@@ -26,6 +26,16 @@ if not exist ".venv\Scripts\python.exe" (
   )
 )
 
+if not exist "rastergator\_native*.pyd" (
+  if exist "native\build.bat" (
+    if not "%RASTERGATOR_NO_NATIVE%"=="1" (
+      echo [RasterGator] Building optional C++17 native kernels with Visual Studio ^(first launch only^)...
+      call "native\build.bat" > "%TEMP%\rastergator-native-build.log" 2>&1
+      if errorlevel 1 echo [RasterGator] Native build skipped - using the Python fallback. Log: %TEMP%\rastergator-native-build.log
+    )
+  )
+)
+
 ".venv\Scripts\python.exe" -m rastergator %*
 if errorlevel 1 pause
 endlocal

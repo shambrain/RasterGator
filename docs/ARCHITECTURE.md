@@ -18,6 +18,12 @@ RasterGator is a local-first, non-destructive photo editor. The frontend is a sm
 │  atomic JSON  │  engine/adjust.py          │
 │  assets/masks │  engine/masks.py           │
 │  thumbnails   │  engine/vision.py          │
+│               │  native_engine.py          │
+│               │        │                   │
+│               │        ▼                   │
+│               │  rastergator._native       │
+│               │  C++17: apply_adjustments, │
+│               │  blend_layer (optional)    │
 └───────────────┴─────────────┬──────────────┘
                               │
                     data/projects/<id>/
@@ -35,6 +41,7 @@ RasterGator is a local-first, non-destructive photo editor. The frontend is a sm
 4. **Simple frontend, capable backend.** The browser handles drawing, pointer interaction and optimistic UI; all pixel math (blending, adjustments, AI inference, inpainting, export) happens in Python with NumPy, OpenCV and Pillow.
 5. **Calm by default.** One clear next step per tab, progressive disclosure, predictable feedback, reversible actions, no interruptions. See [RESEARCH.md](RESEARCH.md).
 6. **Cache by content.** Expensive renders are cached by a SHA-1 hash of document state; edits always produce a new state key.
+7. **Fast where it matters, portable everywhere.** The two hottest pixel kernels (full adjustment pipeline, layer blending) have a dependency-free C++17 implementation built with Visual Studio/CMake; NumPy/OpenCV reference implementations remain the fallback and the parity oracle. See [native/README.md](../native/README.md).
 
 ## 2. Repository layout
 
@@ -43,6 +50,7 @@ rastergator/
   app.py                 FastAPI app factory, all HTTP routes, render cache, asset validation
   models.py              Pydantic request models (Layer, Transform, StateUpdate, tool requests)
   store.py               ProjectStore: project directories, atomic JSON, assets, masks, thumbnails
+  native_engine.py       optional C++ extension loader, status, failure fallback reporting
   __main__.py            `python -m rastergator` launcher (port/host/data/browser flags)
   engine/
     adjust.py            slider specs, presets, tone curves, colour pipeline, auto tone, WB, reference match
@@ -59,16 +67,24 @@ rastergator/
       demo/demo_valley.jpg
       skies/{azure_drift,golden_calm,pastel_dawn}.jpg
       models/yolov8n.onnx
+native/
+  CMakeLists.txt         pybind11 module target, VS 2019–2026 / GCC / Clang friendly, output to rastergator/
+  src/rastergator_native.cpp  C++17 kernels: apply_adjustments + blend_layer, threaded rows, Lab maths
+  build.ps1 / build.bat  Visual Studio (MSVC + CMake) build; writes the generated solution to native/build/
+  build.sh               macOS / Linux CMake build
+  README.md              native design, build, parity tolerances, benchmark, environment variables
 scripts/
   make_assets.py         procedurally generates the synthetic demo landscape
   make_skies.py          procedurally generates the synthetic sky plates
+  benchmark_native.py    Python reference vs C++17 micro-benchmark
 tests/
   conftest.py            fixtures (app, client, demo project, synthetic images)
   test_adjust.py         adjustments, presets, auto tone/WB, reference matching
   test_masks.py          every mask algorithm + brush stroke math + demo helpers
   test_store.py          persistence, atomic writes, assets, masks, validation, EXIF/RGBA
   test_api.py            HTTP contract, rendering, export, transforms, tools, security checks
-  e2e/test_ui_playwright.py  optional browser flows (RG_E2E=1)
+  test_native.py         C++ vs Python parity + dispatch (skipped automatically when not built)
+  e2e/test_ui_playwright.py  optional browser flows (RG_E2E=1): desktop, layer drag, mobile
 docs/
   RESEARCH.md            design research and citations
   ARCHITECTURE.md        this file
@@ -192,6 +208,33 @@ Automatic masks are computed on a work copy whose longest side is at most 800 px
 - `add_asset_bytes` validates uploads (JPEG/WEBP re-encoded with Pillow so metadata is dropped; PNG kept byte-for-byte after verifying Pillow can decode it).
 - Limits: 80 MB upload, 80 MP decoded image, 16 px minimum side.
 
+### 4.6 Native C++17 acceleration (optional, built with Visual Studio)
+
+`rastergator/native_engine.py` tries `from . import _native` at import time unless `RASTERGATOR_NATIVE` is `0/false/off`. When available:
+
+- **`adjust.apply_adjustments`** normalises parameters, applies OpenCV bilateral noise reduction first if requested (passing a prefiltered copy with `noise_reduction = 0`), builds a 256-entry tone LUT from `TONE_CURVES` (single source of truth, cached with `lru_cache`) and calls `_native.apply_adjustments(img, params, lut)`. On any exception it records the error via `note_native_failure`, and falls through to `_apply_adjustments_python` — the original body kept intact as the reference oracle.
+- **`pipeline.blend_layer`** resizes mismatched top/mask arrays then calls `_native.blend_layer(base, top, mask, opacity, mode)`; the former implementation is `_blend_layer_python`.
+- Identity adjustments still take the exact Python copy shortcut; `normal` blending with opacity 1 and no mask copies the top layer directly.
+
+Kernel details (`native/src/rastergator_native.cpp`, C++17, only pybind11 + Python headers at build time):
+
+- **Threading:** thread count = `min(hardware_concurrency, 12)` (override `RASTERGATOR_NATIVE_THREADS`); parallel static row chunks via `std::thread`, GIL released by pybind11 during the call. Each kernel allocates its own output buffer and has no shared mutable state.
+- **`apply_adjustments`:** display-RGB white balance/exposure/soft shoulder → sRGB-linear XYZ D65 Lab → highlight/shadow/white/black smoothsteps → dehaze (percentiles with `nth_element` + linear interpolation matching NumPy) → contrast + tanh roll-off + LUT tone curve → vibrance/saturation/temperature/tint → unsharp clarity → fade/vignette → unsharp sharpen → deterministic grain (mt19937 + Gaussian blur) → Lab→sRGB uint8. The clarity/sharpen/grain Gaussian blurs are separable float filters with `BORDER_REFLECT_101` and a 3.25σ radius; the pre-tone `t0` per pixel is preserved for later temperature/fade math just like the Python code.
+- **`blend_layer`:** per-pixel formulas for normal, multiply, screen, overlay, soft-light, darken and lighten with intermediate uint8 rounding identical to Python, then mask × opacity; luminosity/color use the same manual D65 Lab conversion (base a/b + top L, or base L + top a/b) before alpha blending.
+- **Parity:** non-grain adjustments stay around 0.2–0.3 mean / ≤3 max levels vs Python; every blend mode tested within 0.8 mean / ≤5 max. Grain differs by noise sequence (C++ mt19937 vs NumPy PCG) and is tested for low-pass parity and mean brightness. `tests/test_native.py` exercises 27 parity/dispatch cases.
+- **Status:** `/api/meta.native` reports `{available, enabled, name, version, compiler, threads, kernels, error}`; the SPA renders it as a status-bar badge ("C++17 · 12 threads" or "Python core") and in the Help popover.
+
+Benchmark on the development host (12 threads, MSVC 19.52, 1600×1067 demo; reproduce with `scripts/benchmark_native.py`):
+
+| Kernel / pipeline | Python | C++17 native | Speed-up |
+|---|---:|---:|---:|
+| `apply_adjustments` Daylight preset, full-res | 264 ms | 88 ms | 3.0× |
+| `blend_layer` overlay + mask, full-res | 142 ms | 4.8 ms | 29.6× |
+| Render 2 adjustment layers @1400 px preview | 491 ms | 142 ms | 3.5× |
+| Render 2 adjustment layers full-res export | 640 ms | 150 ms | 4.3× |
+
+Build with `native/build.ps1` (Visual Studio 2019/2022/2026 generator, MSVC + bundled CMake, outputs `rastergator/_native.cp311-win_amd64.pyd` and a solution in `native/build/` — `.slnx` on VS 2026, `.sln` on VS 2019/2022) or `native/build.sh`. Launchers attempt a best-effort first-run build; compiled artifacts and `native/build/` are git-ignored.
+
 ## 5. HTTP API
 
 All endpoints are served by `rastergator.app:create_app`. Errors are JSON `{"detail": ...}`; `FileNotFoundError → 404`, `ValueError → 400`.
@@ -201,7 +244,7 @@ All endpoints are served by `rastergator.app:create_app`. Errors are JSON `{"det
 | `GET /`, `GET /{spa-path}`, `GET /favicon.ico` | SPA and icon (non-`/api` paths fall back to `index.html`). |
 | `GET /static/...` | Static assets (CSS, JS, icon, demo, skies, ONNX model). |
 | `GET /api/health` | Liveness: `{ok, app, version}`. |
-| `GET /api/meta` | Version, 17 adjustment specs, 6 tone curves, 8 presets, 9 blend modes, 6 themes, bundled skies, limits, shortcut list. |
+| `GET /api/meta` | Version, 17 adjustment specs, 6 tone curves, 8 presets, 9 blend modes, 6 themes, bundled skies, limits, shortcut list, and `native` compute status (`available`, `name`, `compiler`, `threads`, `kernels`, `error`). |
 | `GET /api/projects` | Recent projects with id, name, timestamps, size, thumbnail URL. |
 | `POST /api/projects` | Multipart `file` (+ optional `name`) → decode, validate, save, return project (201). |
 | `POST /api/projects/demo` | Create a project from the bundled synthetic demo valley (201). |
@@ -234,6 +277,22 @@ Request models live in `models.py`; the state update schema only allows `normal`
 ## 6. Frontend
 
 `static/js/app.js` is a dependency-free ES module; `icons.js` holds inline SVG paths.
+
+### Command palette (Ctrl+K / ⌘K)
+
+`commandCatalog()` builds about 28 commands from current state: File (open, demo, save, export), Go to (six tool tabs), Edit (undo/redo, auto tone/WB, add adjustment/overlay, detect objects), View (split compare, Calm Focus, fit, reduce motion), Theme (all six themes with swatch) and Help. Each command carries a title, plain-language hint, icon and lowercase keyword string. `filterCommands(query)` tokenises whitespace-separated terms (AND match) and boosts exact/prefix title matches; results are grouped in the DOM and capped at 40. `openPalette()` focuses and selects the input synchronously so fast typing right after `Ctrl+K` never loses characters. Arrow keys/Home/End move the active `aria-activedescendant` option, Enter runs it (after closing the palette), Escape closes, and the backdrop click closes. Commands that change the workspace call the same functions as the visible UI (`openTab`, `handleAction`, `applyTheme`, `setFocus`, `toggleCompare`, `resetView`, `undo/redo`) so behaviour stays consistent.
+
+### Layer drag-and-drop reorder
+
+Each non-base layer card exposes a grip handle (`draggable="true"`). `dragstart` stores `ui.layerDrag`, `dragover` computes whether the pointer is in the upper or lower half of the target card and marks `.drop-before` / `.drop-after` (a base-row drop always inserts *before* base), and `drop` calls `reorderLayers(dragId, targetId, after)`. Reordering works in display order (top → bottom), then converts back to the render array and always pins `base` first. It pushes one undo snapshot and saves through the normal autosave path. The selected-layer Up/Down buttons remain for keyboard/touch.
+
+### Touch gestures
+
+The stage sets `touch-action: none` and tracks active touch pointers in `ui.touch`:
+
+- **Two-finger pinch:** when a second touch appears, any pan/draft is cancelled and `ui.pinch` records distance and midpoint. `pointermove` computes the new distance ratio, calls `zoomAt(midpoint, ratio)` (zoom clamped 0.3×–16×), adds the midpoint delta to pan and clamps pan bounds; lifting either finger ends the pinch.
+- **Double-tap:** single-finger touch in Select mode records `ui.tap`; a release with <10 px movement under 360 ms counts as a tap. Two taps within 330 ms and 36 px toggle between fit and 2.4× around the tap point. When zoomed, the first touch already starts panning; the tap branch cancels that pan if the finger did not move.
+- **One-finger pan while zoomed** works through the existing `selectPan` path; tapping a detection box still masks the object on touch.
 
 ### State and history
 
@@ -272,9 +331,9 @@ Compare mode draws the original preview on the left and the edited preview clipp
 - **Sky** — next-sky strength/feather/mirror settings; bundled synthetic sky cards; custom sky upload; list of existing sky layers to select.
 - **Tone ref** — upload reference button; saved reference layers with thumbnails, strength/mask summary, select/delete.
 
-### Themes and responsive CSS
+### Themes, Fluent surfaces and responsive CSS
 
-Themes are CSS custom-property sets selected by `html[data-theme]` (`rastergator`, `blue-hour`, `paper-calm`, `forest-mist`, `slate-studio`, `midnight-contrast`). Theme and reduced-motion choices persist in `localStorage`. Layout breakpoints:
+Themes are CSS custom-property sets selected by `html[data-theme]` (`rastergator`, `blue-hour`, `paper-calm`, `forest-mist`, `slate-studio`, `midnight-contrast`). Theme and reduced-motion choices persist in `localStorage`. Fluent details live in the "fluent details & command palette" CSS section: acrylic popovers and palette (`backdrop-filter: blur(26px) saturate(1.35)` with opaque fallback), a vertical selection pill on the active rail button, inner-highlight depth and pressed scale on primary buttons, animated drop indicators for layer drag, a `.native-badge` compute pill, and the command palette panel. The top bar includes a command trigger with a `Ctrl K` keycap; it collapses to an icon at ≤1100 px. Layout breakpoints:
 
 | Width | Layout |
 |---|---|
@@ -305,11 +364,13 @@ Known limitations:
 - Exports are sRGB, 8-bit. There is no RAW decoder, colour-profile conversion or HDR pipeline.
 - Maximum 80 MB / 80 MP input; very large photos are slower to render (the preview is capped at 1400 px, but export and some masks run at full resolution).
 
-## 8. Testing
+## 8. Testing and CI
 
-- `python -m pytest -q` runs 38 backend tests (~12 s): adjustments and colour maths, every mask algorithm on synthetic images plus the bundled demo, the store (atomic saves, masks, assets, EXIF/RGBA, limits, path safety), and the HTTP API end to end (project lifecycle, validation, caching, blend modes, transforms, export formats, auto helpers, detection, masks, brush, retouch, sky/reference/overlay uploads).
-- `RG_E2E=1 python -m pytest tests/e2e -q` runs two Playwright tests against a real uvicorn subprocess: desktop editing (demo → adjust → preset → auto sky mask → brush stroke + undo → sky layer → theme → Calm Focus → compare → PNG export → reload persistence) and mobile layout (no horizontal overflow, drawer open/close, theme and export sheets fit, landscape phone). Tests are skipped automatically unless `RG_E2E=1`; they use Google Chrome (`channel="chrome"`) or a Playwright-installed Chromium.
-- Synthetic demo and sky assets are generated by `scripts/make_assets.py` and `scripts/make_skies.py`; no personal photos are required or committed.
+- `python -m pytest -q` runs the backend suite in forced/automatic mode. Without the native extension it is **39 passed, 28 skipped** (~11 s): 38 core tests plus the `/api/meta` native-status test; the 27 parity/dispatch tests in `tests/test_native.py` skip automatically. The core suite covers adjustments and colour maths, every mask algorithm on synthetic images plus the bundled demo, the store (atomic saves, masks, assets, EXIF/RGBA, limits, path safety), and the HTTP API end to end (lifecycle, validation, blending, caching, transforms, export formats, auto helpers, detection, masks, brush, retouch, sky/reference/overlay uploads).
+- **With the C++ extension built** the same command runs **66 tests**: all core tests now exercise the native dispatch path through `apply_adjustments`/`blend_layer`, and `tests/test_native.py` adds parity comparisons for 14 adjustment scenarios (exposure, white balance, tone, vibrance, dehaze ±, clarity, sharpen, fade/vignette, noise reduction, four presets), all 9 blend modes × mask × opacity, grain statistics, shape resizing and tiny-image handling, plus the identity shortcut.
+- `RG_E2E=1 python -m pytest tests/e2e -q` runs three Playwright tests against a real uvicorn subprocess: desktop editing/export/reload (also palette navigation, theme commands and native badge), layer-stack grip drag-reorder with undo, and mobile layout (no horizontal overflow at 390/740 px, drawer, on-screen palette, double-tap zoom in/out, theme and export sheets fit, landscape). Tests are skipped automatically unless `RG_E2E=1`; they use Google Chrome (`channel="chrome"`) or a Playwright-installed Chromium.
+- `scripts/make_assets.py` and `scripts/make_skies.py` generate the synthetic demo and sky plates; no personal photos are required or committed. `scripts/benchmark_native.py` reports the C++ vs Python timings shown above.
+- **GitHub Actions** (`.github/workflows/ci.yml`) runs on `ubuntu-latest` and `windows-latest` with Python 3.11: install requirements, run tests with `RASTERGATOR_NATIVE=0`, build the native module (`native/build.ps1` on Windows, `native/build.sh` on Linux), run tests with `RASTERGATOR_NATIVE=1`, then boot-check `/api/meta` with native available.
 
 ## 9. Extending
 
@@ -318,6 +379,8 @@ Known limitations:
 - **New theme:** add a `THEMES` entry in `app.py` and a matching `html[data-theme="..."]` token block in `app.css`; verify text contrast ≥ 4.5:1.
 - **New mask kind:** add a `Literal` option to `AutoMaskRequest`, implement a function in `masks.py`, branch in `app.py:auto_mask`; the SPA needs a button in the Masks panel and a `case` mapping in `runAutoMask`.
 - **New layer type:** extend the `Layer.type` literal, handle it in `pipeline.render_document`, and add UI creation/property controls.
+- **New native kernel:** add the Python function to `engine/`, implement the C++ kernel in `native/src/rastergator_native.cpp`, bind it in `PYBIND11_MODULE`, call it from `native_engine.native_module` with a guarded fallback, and extend `tests/test_native.py` with parity cases. Rebuild with `native/build.ps1` (Windows) or `native/build.sh`. Keep the Python reference implementation as the oracle.
+- **New Fluent command:** add one `add(...)` entry in `commandCatalog()` (id, group, title, hint, icon, run, keywords[, swatch]) — the palette search, keyboard navigation and grouping pick it up automatically.
 
 ## 10. Third-party assets
 

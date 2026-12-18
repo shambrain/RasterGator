@@ -22,4 +22,22 @@ if (-not (Test-Path $venvPython)) {
     if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 }
 
+# Best-effort first-run build of the optional C++17 kernels using Visual Studio (MSVC + CMake).
+# Set RASTERGATOR_NO_NATIVE=1 to skip; the app falls back to Python/NumPy automatically.
+$nativePyd = Get-ChildItem (Join-Path $PSScriptRoot "rastergator") -Filter "_native*.pyd" -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $nativePyd -and $env:RASTERGATOR_NO_NATIVE -ne "1" -and (Test-Path (Join-Path $PSScriptRoot "native\build.ps1"))) {
+    Write-Host "[RasterGator] Building optional C++17 native kernels with Visual Studio (first launch only) ..."
+    $buildLog = Join-Path $env:TEMP "rastergator-native-build.log"
+    try {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "native\build.ps1") *> $buildLog
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[RasterGator] Native C++17 core ready."
+        } else {
+            Write-Host "[RasterGator] Native build skipped - using the Python fallback. Log: $buildLog"
+        }
+    } catch {
+        Write-Host "[RasterGator] Native build skipped - using the Python fallback. Log: $buildLog"
+    }
+}
+
 & $venvPython -m rastergator @args

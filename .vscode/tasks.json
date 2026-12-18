@@ -8,6 +8,20 @@
       "problemMatcher": []
     },
     {
+      "label": "RasterGator: build C++ native kernels (Visual Studio)",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1",
+      "group": "build",
+      "problemMatcher": ["$msCompile"]
+    },
+    {
+      "label": "RasterGator: run app (rebuild native first)",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1; ${command:python.interpreterPath} -m rastergator --no-browser",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
       "label": "RasterGator: run app",
       "type": "shell",
       "command": "${command:python.interpreterPath} -m rastergator --no-browser",

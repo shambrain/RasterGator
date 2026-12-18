@@ -23,11 +23,25 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
-      - name: Run backend test suite
+      - name: Run backend tests (pure Python fallback)
         run: python -m pytest -q
         env:
           PYTHONIOENCODING: utf-8
           RASTERGATOR_DATA: ${{ runner.temp }}/rastergator-ci-data
-      - name: Boot check (app imports and serves meta)
+          RASTERGATOR_NATIVE: "0"
+      - name: Build C++17 native kernels (Visual Studio, Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./native/build.ps1
+      - name: Build C++17 native kernels (GCC/Clang + CMake, Linux)
+        if: runner.os != 'Windows'
+        run: PYTHON="$(command -v python)" bash native/build.sh
+      - name: Run backend tests (native C++ core, parity tests included)
+        run: python -m pytest -q
+        env:
+          PYTHONIOENCODING: utf-8
+          RASTERGATOR_DATA: ${{ runner.temp }}/rastergator-ci-data
+          RASTERGATOR_NATIVE: "1"
+      - name: Boot check (app imports and serves meta with native status)
         run: |
-          python -c "import os, tempfile; os.environ['RASTERGATOR_DATA']=tempfile.mkdtemp(); from fastapi.testclient import TestClient; from rastergator.app import create_app; c=TestClient(create_app(os.environ['RASTERGATOR_DATA'])); m=c.get('/api/meta').json(); print(m['app'], m['version'], len(m['themes']), 'themes'); assert len(m['themes']) == 6"
+          python -c "import os, tempfile; os.environ['RASTERGATOR_DATA']=tempfile.mkdtemp(); from fastapi.testclient import TestClient; from rastergator.app import create_app; c=TestClient(create_app(os.environ['RASTERGATOR_DATA'])); m=c.get('/api/meta').json(); n=m['native']; print(m['app'], m['version'], len(m['themes']), 'themes', '| native:', n['available'], n['compiler'], n['threads']); assert len(m['themes']) == 6 and n['available']"

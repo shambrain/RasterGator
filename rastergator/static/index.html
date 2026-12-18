@@ -25,6 +25,7 @@
       </div>
       <button class="btn ghost only-narrow" id="btn-drawer" type="button" title="Show or hide editing tools" aria-controls="left-panel" aria-expanded="false"></button>
       <div class="top-actions" role="toolbar" aria-label="Project actions">
+        <button class="btn ghost cmd-open" id="btn-palette" type="button" title="Command palette (Ctrl+K)" aria-label="Open command palette" aria-haspopup="dialog"></button>
         <button class="btn ghost" id="btn-import" type="button" title="Open another photo (replaces current project)" aria-label="Open photo"></button>
         <button class="btn ghost" id="btn-recent" type="button" title="Recent projects" data-align="left" aria-label="Recent projects" aria-haspopup="true"></button>
         <span class="sep"></span>
@@ -140,6 +141,7 @@
           <div class="keyrow"><kbd>B</kbd><span>Paint mask brush</span></div>
           <div class="keyrow"><kbd>R</kbd><span>Retouch (heal) brush</span></div>
           <div class="keyrow"><kbd>T</kbd><span>Tone reference tab</span></div>
+          <div class="keyrow"><kbd>Ctrl K</kbd><span>Command palette</span></div>
           <div class="keyrow"><kbd>F</kbd><span>Calm Focus mode</span></div>
           <div class="keyrow"><kbd>0</kbd><span>Fit photo to screen</span></div>
         </section>
@@ -149,11 +151,22 @@
     <footer class="statusbar" role="status">
       <div class="status-left"><span class="local-dot"></span><span id="status-local">Local only — your photos never leave this computer</span></div>
       <div class="status-mid" id="status-message">Ready</div>
-      <div class="status-right"><span id="status-render"></span><span id="status-session"></span></div>
+      <div class="status-right"><span id="status-native" class="native-badge" title="Compute core">—</span><span id="status-render"></span><span id="status-session"></span></div>
     </footer>
 
     <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
     <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+    <div id="palette" class="palette-root hidden" role="dialog" aria-modal="true" aria-label="Command palette">
+      <div class="palette-panel" role="document">
+        <div class="palette-input-row">
+          <span id="palette-icon" class="palette-icon"></span>
+          <input id="palette-input" type="text" placeholder="Type a command or search…" autocomplete="off" spellcheck="false" aria-label="Search commands" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list">
+          <kbd>Esc</kbd>
+        </div>
+        <div id="palette-list" class="palette-list" role="listbox" aria-label="Commands"></div>
+        <div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> navigate</span><span><kbd>Enter</kbd> run</span><span><kbd>Ctrl K</kbd> toggle</span></div>
+      </div>
+    </div>
 
     <input type="file" id="file-import" accept="image/*" hidden>
     <input type="file" id="file-sky" accept="image/*" hidden>

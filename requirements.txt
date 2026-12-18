@@ -6,3 +6,5 @@ pillow>=10.4
 numpy>=1.26
 opencv-contrib-python-headless>=4.10
 pydantic>=2.7
+# Header-only bindings used to build the optional C++17 native kernels (auto-built by the launchers).
+pybind11>=2.12

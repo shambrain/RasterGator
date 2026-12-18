@@ -5,6 +5,9 @@ import copy
 import cv2
 import numpy as np
 
+from functools import lru_cache
+from ..native_engine import native_module, note_native_failure
+
 # (min, max, step, default, group, label)
 ADJUSTMENT_SPECS: list[dict] = [
     {"key": "exposure", "label": "Exposure", "min": -3.0, "max": 3.0, "step": 0.05, "default": 0.0, "group": "Light"},
@@ -100,8 +103,7 @@ def _bilateral(img: np.ndarray, amount: float) -> np.ndarray:
     return cv2.bilateralFilter(img, d=d, sigmaColor=8 + a * 0.65, sigmaSpace=3 + a * 0.03)
 
 
-def apply_adjustments(img_bgr: np.ndarray, adj: dict | None, ref_img: np.ndarray | None = None) -> np.ndarray:
-    """Apply pointwise/tone adjustments to a BGR uint8 image. Returns BGR uint8."""
+def _normalize_adjustments(adj: dict | None) -> dict:
     a = default_adjustments()
     if adj:
         for k, v in adj.items():
@@ -109,9 +111,60 @@ def apply_adjustments(img_bgr: np.ndarray, adj: dict | None, ref_img: np.ndarray
                 a[k] = float(v)
             elif k == "tone_curve" and v in TONE_CURVES:
                 a[k] = v
-    if all(abs(float(a[s["key"]]) - float(s["default"])) < 1e-9 for s in ADJUSTMENT_SPECS) and a["tone_curve"] == "linear" and ref_img is None:
-        return img_bgr.copy()
+    return a
 
+
+def _is_identity(a: dict) -> bool:
+    return all(abs(float(a[s["key"]]) - float(s["default"])) < 1e-9 for s in ADJUSTMENT_SPECS) and a["tone_curve"] == "linear"
+
+
+@lru_cache(maxsize=8)
+def _tone_lut(name: str) -> np.ndarray:
+    """256-entry float32 tone-curve LUT shared with the C++ kernel (single source of truth: TONE_CURVES)."""
+    xs, ys = TONE_CURVES.get(name, TONE_CURVES["linear"])
+    return np.ascontiguousarray(np.interp(np.arange(256), xs, ys).astype(np.float32))
+
+
+def _can_use_native(img_bgr: np.ndarray | None) -> bool:
+    return (
+        native_module is not None
+        and isinstance(img_bgr, np.ndarray)
+        and img_bgr.dtype == np.uint8
+        and img_bgr.ndim == 3
+        and img_bgr.shape[2] == 3
+        and min(img_bgr.shape[:2]) >= 2
+    )
+
+
+def _apply_adjustments_native(img_bgr: np.ndarray, a: dict) -> np.ndarray:
+    base = img_bgr
+    params = dict(a)
+    if params["noise_reduction"] > 0:
+        # Bilateral filtering stays in OpenCV; the C++ pipeline receives the prefiltered copy.
+        base = _bilateral(base, params["noise_reduction"])
+        params["noise_reduction"] = 0.0
+    return native_module.apply_adjustments(np.ascontiguousarray(base), params, _tone_lut(params["tone_curve"]))
+
+
+def apply_adjustments(img_bgr: np.ndarray, adj: dict | None, ref_img: np.ndarray | None = None) -> np.ndarray:
+    """Apply pointwise/tone adjustments to a BGR uint8 image. Returns BGR uint8.
+
+    Dispatches to the optional C++17 kernel when available; otherwise (or on any native error)
+    uses the NumPy/OpenCV reference implementation `_apply_adjustments_python`.
+    """
+    a = _normalize_adjustments(adj)
+    if _is_identity(a) and ref_img is None:
+        return img_bgr.copy()
+    if _can_use_native(img_bgr):
+        try:
+            return _apply_adjustments_native(img_bgr, a)
+        except Exception as exc:  # pragma: no cover - safety net; parity is tested in tests/test_native.py
+            note_native_failure(exc)
+    return _apply_adjustments_python(img_bgr, a)
+
+
+def _apply_adjustments_python(img_bgr: np.ndarray, a: dict) -> np.ndarray:
+    """Reference NumPy/OpenCV implementation of the adjustment pipeline."""
     h, w = img_bgr.shape[:2]
     base = img_bgr
     if a["noise_reduction"] > 0:
@@ -226,9 +279,6 @@ def apply_adjustments(img_bgr: np.ndarray, adj: dict | None, ref_img: np.ndarray
     out = cv2.cvtColor(out_lab, cv2.COLOR_LAB2BGR)
     out = np.clip(out * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
-    if ref_img is not None:
-        strength = float(a.get("reference_strength", 75.0)) / 100.0 if isinstance(a.get("reference_strength", 75.0), (int, float)) else 0.75
-        # stored under layer; handled in pipeline via reference_match; kept here for direct calls only if key provided
     return out
 
 

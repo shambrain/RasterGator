@@ -5,6 +5,7 @@ import os
 import cv2
 import numpy as np
 
+from ..native_engine import native_module, note_native_failure
 from .adjust import apply_adjustments, default_adjustments, reference_match
 
 BUNDLED_SKIES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static", "assets", "skies")
@@ -76,7 +77,39 @@ def _blend(base: np.ndarray, top: np.ndarray, mode: str) -> np.ndarray:
 
 
 def blend_layer(base: np.ndarray, top: np.ndarray, mask: np.ndarray | None, opacity: float = 1.0, mode: str = "normal") -> np.ndarray:
-    """Blend top over base using blend mode, layer opacity and optional 0..1 mask."""
+    """Blend top over base with blend mode, layer opacity and optional 0..1 mask.
+
+    Dispatches to the C++17 kernel when available; otherwise uses `_blend_layer_python`.
+    Both paths resize mismatched layers/masks and clamp outputs to uint8 identically.
+    """
+    if (
+        native_module is not None
+        and isinstance(base, np.ndarray) and isinstance(top, np.ndarray)
+        and base.dtype == np.uint8 and top.dtype == np.uint8
+        and base.ndim == 3 and top.ndim == 3 and base.shape[2] == 3 and top.shape[2] == 3
+        and base.shape[0] >= 1 and base.shape[1] >= 1
+    ):
+        try:
+            if top.shape[:2] != base.shape[:2]:
+                top = cv2.resize(top, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_AREA)
+            m = mask
+            if m is not None:
+                if m.shape[:2] != base.shape[:2]:
+                    m = cv2.resize(m, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_LINEAR)
+                if m.ndim != 2 or m.dtype != np.uint8:
+                    m = np.clip(m, 0, 255).astype(np.uint8)
+            return native_module.blend_layer(
+                np.ascontiguousarray(base), np.ascontiguousarray(top),
+                None if m is None else np.ascontiguousarray(m),
+                float(np.clip(opacity, 0.0, 1.0)), mode or "normal",
+            )
+        except Exception as exc:  # pragma: no cover - safety net; parity is tested in tests/test_native.py
+            note_native_failure(exc)
+    return _blend_layer_python(base, top, mask, opacity, mode)
+
+
+def _blend_layer_python(base: np.ndarray, top: np.ndarray, mask: np.ndarray | None, opacity: float = 1.0, mode: str = "normal") -> np.ndarray:
+    """Reference NumPy/OpenCV implementation of layer blending."""
     if base.shape[:2] != top.shape[:2]:
         top = cv2.resize(top, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_AREA)
     blended = _blend(base, top, mode or "normal")

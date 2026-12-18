@@ -52,6 +52,10 @@ const P = {
   arrowRight: '<path d="M4 12h16M14 6l6 6-6 6"/>',
   refresh: '<path d="M20 4v6h-6"/><path d="M20 10a8 8 0 1 0-2 7"/>',
   play: '<path d="m8 5 11 7-11 7V5Z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',
+  grip: '<circle cx="9" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.3" fill="currentColor" stroke="none"/>',
+  bolt: '<path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z"/>',
+  enter: '<path d="M9 10 5 14l4 4"/><path d="M5 14h9a5 5 0 0 0 5-5V4"/>',
 };
 
 export function icon(name, size = 18, stroke = 1.8) {

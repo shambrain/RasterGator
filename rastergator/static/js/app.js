@@ -43,7 +43,11 @@ const ui = {
   skyStrength: 100, skyFeather: 1.5, skyFlip: false,
   dragDepth: 0, lastRenderMs: 0,
   drawerOpen: true,
+  layerDrag: null,
+  touch: new Map(), pinch: null, tap: null, lastTap: null,
 };
+let paletteItems = [];
+let paletteIndex = 0;
 
 /* ------------------------------------------------------------------ tiny API */
 async function api(path, options = {}) {
@@ -440,7 +444,7 @@ function updateStageHint() {
   else if (ui.tool === 'retouch') txt = narrow ? 'Retouch brush · paint over a small distraction to heal a copy' : 'Retouch brush · paint over a distraction to heal it · edits use a new copy, original stays safe';
   else if (ui.compare) txt = 'Before / after split · drag the centre handle';
   else if (ui.detections.length) txt = narrow ? 'Objects detected · tap a box to turn it into a mask' : 'Objects detected · click a box or a chip to turn it into a precise mask';
-  else txt = narrow ? 'Tap a tool on the left · drag to pan when zoomed' : 'Space + drag to pan · scroll to zoom · \\ shows original · / before-after split';
+  else txt = narrow ? 'Pinch or double-tap to zoom · tap a tool on the left' : 'Space + drag to pan · scroll to zoom · \\ shows original · / before-after split';
   els.stageHint.textContent = txt;
   els.stageHint.classList.remove('hidden');
 }
@@ -459,6 +463,9 @@ function wireStaticIcons() {
   set('btn-focus', 'leaf', 'Focus'); set('btn-theme', 'palette', 'Themes'); set('btn-help', 'help'); set('btn-export', 'download', 'Export');
   set('btn-drawer', 'sliders', 'Tools'); set('btn-drawer-close', 'x');
   set('btn-focus-right', 'leaf'); set('btn-motion', 'leaf');
+  const palBtn = document.getElementById('btn-palette');
+  if (palBtn) palBtn.innerHTML = `${icon('search', 15)}<kbd class="cmd-kbd">Ctrl K</kbd>`;
+  if (els.paletteIcon) els.paletteIcon.innerHTML = icon('search', 18);
   $('#zoom-out').innerHTML = icon('zoomOut', 15); $('#zoom-in').innerHTML = icon('zoomIn', 15); $('#zoom-fit').innerHTML = icon('fit', 15);
   const railIcons = { adjust: 'sliders', layers: 'layers', masks: 'mask', presets: 'sparkle', sky: 'cloud', reference: 'droplet' };
   $$('.rail-btn').forEach((b) => { const ic = $('.rail-ic', b); if (ic) ic.innerHTML = icon(railIcons[b.dataset.tab], 21); });
@@ -570,10 +577,11 @@ function renderLayersPanel() {
       <button class="btn ghost sm" data-action="add-reference">${icon('droplet', 14)} Tone ref</button>
       <button class="btn ghost sm" data-action="add-sky-tab">${icon('cloud', 14)} Sky</button>
     </div></div>`;
-  html += `<div class="section"><div class="section-title"><span>Stack</span><small>top → bottom</small></div><div class="layer-list" id="layer-list">`;
+  html += `<div class="section"><div class="section-title"><span>Stack</span><small>top → bottom · drag grip to reorder</small></div><div class="layer-list" id="layer-list">`;
   const rev = [...state.layers].reverse();
   for (const l of rev) {
     const selected = sel && l.id === sel.id;
+    const canDrag = l.id !== 'base';
     const tags = [];
     if (l.type === 'sky') tags.push('Sky');
     if (l.type === 'image') tags.push('Overlay');
@@ -583,6 +591,7 @@ function renderLayersPanel() {
       <button class="eye ${l.visible ? '' : 'off'}" data-action="toggle-visible" data-layer="${esc(l.id)}" title="${l.visible ? 'Hide layer' : 'Show layer'}">${icon(l.visible ? 'eye' : 'eyeOff', 16)}</button>
       <span class="layer-type-ic">${icon(typeIcon(l), 15)}</span>
       <button class="layer-main" data-action="select-layer" data-layer="${esc(l.id)}"><b>${esc(l.name)}</b><small>${esc(layerTypeLabel(l))}${tags.length ? ' · ' + tags.join(' · ') : ''}${Math.round((l.opacity ?? 1) * 100) !== 100 ? ` · ${Math.round(l.opacity * 100)}%` : ''}</small></button>
+      <button class="drag-handle" draggable="${canDrag}" data-drag-layer="${esc(l.id)}" title="${canDrag ? 'Drag to reorder · Up / Down also work' : 'Original stays at the bottom'}" aria-label="Drag ${esc(l.name)} to reorder the stack" ${canDrag ? '' : 'disabled'}>${icon('grip', 15)}</button>
       ${l.id !== 'base' ? `<button class="mini-act" data-action="duplicate-layer" data-layer="${esc(l.id)}" title="Duplicate layer">${icon('copy', 14)}</button>` : ''}
     </div>`;
   }
@@ -841,6 +850,33 @@ function setBusy(el, on) { if (!el) return; el.disabled = on; el.classList.toggl
 function selectLayer(id) {
   if (!state || !state.layers.some(l => l.id === id)) return;
   state.selected_layer = id; ui.activeSlider = null; ui.activeProp = null;
+  renderAll();
+}
+function clearLayerDropMarks() {
+  $$('.layer-row', els.leftPanel).forEach((r) => r.classList.remove('drop-before', 'drop-after', 'dragging'));
+}
+function reorderLayers(dragId, targetId, after) {
+  if (!state || !dragId || !targetId || dragId === targetId || dragId === 'base') return;
+  const moving = state.layers.find((l) => l.id === dragId);
+  if (!moving) return;
+  // Display order is top -> bottom (reverse of the bottom -> top render array).
+  const display = [...state.layers].reverse().map((l) => l.id);
+  const from = display.indexOf(dragId);
+  if (from < 0 || display.indexOf(targetId) < 0) return;
+  display.splice(from, 1);
+  const tIdx = display.indexOf(targetId);
+  let insertAt = tIdx + (after ? 1 : 0);
+  const baseIdx = display.indexOf('base');
+  if (baseIdx >= 0 && insertAt > baseIdx) insertAt = baseIdx;   // base stays at the bottom
+  display.splice(insertAt, 0, dragId);
+  // Normalise so base is always the first layer in the render array.
+  const ordered = display.filter((id) => id !== 'base'); ordered.push('base');
+  const byId = new Map(state.layers.map((l) => [l.id, l]));
+  const next = ordered.reverse().map((id) => byId.get(id)).filter(Boolean);
+  if (next.length !== state.layers.length || next.every((l, i) => l.id === state.layers[i].id)) return;
+  pushHistory();
+  state.layers = next;
+  markChanged({ message: `${moving.name} moved in the stack` });
   renderAll();
 }
 function ensureBrushAllowed() {
@@ -1178,17 +1214,44 @@ function onWheel(ev) {
   if (!state || !ui.previewBitmap) return; ev.preventDefault();
   const r = els.stage.getBoundingClientRect(); zoomAt(ev.clientX - r.left, ev.clientY - r.top, Math.exp(-ev.deltaY * 0.0015));
 }
+function touchPair() {
+  const pts = Array.from(ui.touch.values()).slice(0, 2);
+  if (pts.length < 2) return null;
+  const [a, b] = pts;
+  return { dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+}
 function onStageDown(ev) {
   if (!state || !ui.previewBitmap) return;
   els.stage.focus({ preventScroll: true });
   if (window.innerWidth <= 760 && isDrawerOpen()) { closeDrawer(); return; }
   const p = imgNorm(ev); if (!p) return;
+  const isTouch = ev.pointerType === 'touch';
+
+  // --- touch bookkeeping: two-finger pinch zoom/pan and double-tap zoom
+  if (isTouch) {
+    ui.touch.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (ui.touch.size >= 2) {
+      const pair = touchPair();
+      if (ui.draft) { ui.draft = null; scheduleOverlay(); }
+      ui.panning = null; ui.splitDrag = null; ui.tap = null; ui.lastTap = null;
+      els.stage.classList.remove('panning');
+      ui.pinch = pair;
+      ui.touch.forEach((_, id) => { try { els.stage.setPointerCapture(id); } catch (_) {} });
+      ev.preventDefault();
+      return;
+    }
+    ui.pinch = null;
+    if (ui.tool === 'select' && ev.isPrimary !== false) {
+      ui.tap = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, t: performance.now(), moved: false };
+    }
+  }
+
   // split handle drag
   if (ui.compare && !ui.beforeHold) {
     const r = stageMetrics(false);
     const sx = r ? r.x + r.w * ui.split : -1;
     if (Math.abs(p.mx - sx) < 24 && p.my > p.m.y - 16 && p.my < p.m.y + p.m.h + 16) {
-      ui.splitDrag = { pointerId: ev.pointerId }; els.stage.setPointerCapture(ev.pointerId); ev.preventDefault(); return;
+      ui.tap = null; ui.splitDrag = { pointerId: ev.pointerId }; els.stage.setPointerCapture(ev.pointerId); ev.preventDefault(); return;
     }
   }
   const left = ev.button === 0;
@@ -1197,7 +1260,7 @@ function onStageDown(ev) {
   // clicking a detected object box in Select mode turns it into a mask
   if (!forcePan && left && ui.tool === 'select' && isIdentityTransform() && ui.detections.length && p.inside) {
     const hit = ui.boxRects.find(b => p.mx >= b.x && p.mx <= b.x + b.w && p.my >= b.y && p.my <= b.y + b.h);
-    if (hit) { runAutoMask('object', null, hit.det.box); ev.preventDefault(); return; }
+    if (hit) { ui.tap = null; runAutoMask('object', null, hit.det.box); ev.preventDefault(); return; }
   }
   // dragging in Select mode while zoomed pans the photo
   const selectPan = left && ui.tool === 'select' && ui.zoom > 1.02 && !ui.compare && p.inside;
@@ -1216,6 +1279,20 @@ function onStageDown(ev) {
 function onStageMove(ev) {
   if (!state) return;
   const r = els.stage.getBoundingClientRect(); const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  if (ev.pointerType === 'touch') {
+    if (ui.touch.has(ev.pointerId)) ui.touch.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (ui.tap && ui.tap.id === ev.pointerId && !ui.tap.moved && Math.hypot(ev.clientX - ui.tap.x, ev.clientY - ui.tap.y) > 10) ui.tap.moved = true;
+    if (ui.pinch && ui.touch.size >= 2) {
+      const pair = touchPair(); if (!pair) return;
+      const factor = pair.dist / ui.pinch.dist;
+      if (Math.abs(factor - 1) > 0.002) zoomAt(pair.cx - r.left, pair.cy - r.top, factor);
+      ui.panX += pair.cx - ui.pinch.cx; ui.panY += pair.cy - ui.pinch.cy;
+      clampPan(stageMetrics(false));
+      ui.pinch.dist = pair.dist; ui.pinch.cx = pair.cx; ui.pinch.cy = pair.cy;
+      updateZoomLabel(); updateChrome(); drawAll();
+      return;
+    }
+  }
   if (ui.splitDrag) {
     const p = imgNorm(ev); if (p) { ui.split = clamp((p.mx - p.m.x) / p.m.w, 0.04, 0.96); drawPhoto(); }
     return;
@@ -1238,8 +1315,31 @@ function onStageMove(ev) {
   }
 }
 async function onStageUp(ev) {
+  if (ev.pointerType === 'touch') {
+    ui.touch.delete(ev.pointerId);
+    const isTap = ui.tap && ui.tap.id === ev.pointerId ? ui.tap : null;
+    if (isTap) ui.tap = null;
+    if (ui.pinch) {
+      if (ui.touch.size < 2) ui.pinch = null;
+      try { els.stage.releasePointerCapture(ev.pointerId); } catch (_) {}
+      return;
+    }
+    if (isTap && ev.type !== 'pointercancel' && !isTap.moved && performance.now() - isTap.t < 360 && ui.tool === 'select' && ui.touch.size === 0) {
+      if (ui.panning) { ui.panning = null; els.stage.classList.remove('panning'); }
+      const now = performance.now(); const last = ui.lastTap;
+      if (last && now - last.t < 330 && Math.hypot(isTap.x - last.x, isTap.y - last.y) < 36) {
+        ui.lastTap = null;
+        if (ui.zoom > 1.05) resetView();
+        else { const r = els.stage.getBoundingClientRect(); zoomAt(isTap.x - r.left, isTap.y - r.top, 2.4); }
+      } else {
+        ui.lastTap = { t: now, x: isTap.x, y: isTap.y };
+      }
+      try { els.stage.releasePointerCapture(ev.pointerId); } catch (_) {}
+      return;
+    }
+  }
   if (ui.splitDrag) { ui.splitDrag = null; try { els.stage.releasePointerCapture(ev.pointerId); } catch (_) {} return; }
-  if (ui.panning) { ui.panning = null; els.stage.classList.remove('panning'); try { els.stage.releasePointerCapture(ev.pointerId); } catch (_) {} return; }
+  if (ui.panning) { if (ui.panning.pointerId === ev.pointerId || ev.pointerType !== 'touch') { ui.panning = null; els.stage.classList.remove('panning'); } try { els.stage.releasePointerCapture(ev.pointerId); } catch (_) {} return; }
   if (ui.draft) {
     const draft = ui.draft; ui.draft = null; scheduleOverlay();
     if (draft.points.length === 0) return;
@@ -1319,6 +1419,7 @@ function buildHelpPopover() {
     <div class="help-section"><h4>Shortcuts</h4>${META.shortcuts.map(s => `<div class="help-row"><kbd>${esc(s.keys)}</kbd><span>${esc(s.action)}</span></div>`).join('')}</div>
     <div class="help-section"><h4>What is real under the hood</h4>
       <div class="help-row"><span>Layers &amp; masks</span><span>non-destructive NumPy / OpenCV</span></div>
+      <div class="help-row"><span>Compute core</span><span>${esc(nativeSummary())}</span></div>
       <div class="help-row"><span>Object detection</span><span>YOLOv8n ONNX, on device</span></div>
       <div class="help-row"><span>Sky &amp; subject</span><span>connected colour + GrabCut matte</span></div>
       <div class="help-row"><span>Tone reference</span><span>CIELAB statistics matching</span></div>
@@ -1326,6 +1427,24 @@ function buildHelpPopover() {
       <div class="help-row"><span>Privacy</span><span>no uploads, no accounts, no telemetry</span></div>
     </div>
     <div class="help-section"><h4>Calm by design</h4><p style="margin:0;font-size:11.8px;line-height:1.55;color:var(--muted)">One clear next step, forgiving undo, quiet autosave, restrained colour and reduced-motion support keep cognitive load low — especially when you are working against a clock.</p></div>`;
+}
+function nativeSummary() {
+  const n = META?.native || {};
+  if (!n.available) return 'Python fallback · NumPy / OpenCV';
+  return `C++17 native · ${n.compiler || 'compiled'} · ${n.threads} thread${n.threads === 1 ? '' : 's'}`;
+}
+function renderNativeStatus() {
+  const n = META?.native || {};
+  if (!els.statusNative) return;
+  if (n.available) {
+    els.statusNative.dataset.kind = 'native';
+    els.statusNative.innerHTML = `${icon('bolt', 11)}<span class="native-full">C++17 · ${n.threads} threads</span><span class="native-short">C++</span>`;
+    els.statusNative.title = `Native C++17 core active — ${n.compiler || 'compiled'}, ${n.threads} threads. Kernels: ${(n.kernels || []).join(', ')}`;
+  } else {
+    els.statusNative.dataset.kind = 'python';
+    els.statusNative.innerHTML = `${icon('bolt', 11)}<span class="native-full">Python core</span><span class="native-short">Py</span>`;
+    els.statusNative.title = `NumPy / OpenCV fallback active. Build native/build.ps1 with Visual Studio for the C++17 core.${n.error ? ' (' + n.error + ')' : ''}`;
+  }
 }
 function applyTheme(id) {
   if (!META.themes.some(t => t.id === id)) id = 'rastergator';
@@ -1342,6 +1461,120 @@ function setFocus(on) {
 }
 function setReducedMotion(on) {
   ui.reducedMotion = on; document.documentElement.dataset.reducedMotion = on ? 'true' : 'false'; localStorage.setItem('rg-reduced-motion', on ? '1' : '0'); updateChrome();
+}
+
+/* ------------------------------------------------------------------ command palette (Fluent command bar) */
+function tempButton(dataset = {}) { const b = document.createElement('button'); Object.assign(b.dataset, dataset); return b; }
+
+function commandCatalog() {
+  const cmds = [];
+  const add = (id, group, title, hint, ic, run, keywords = '', swatch = '') => cmds.push({ id, group, title, hint, icon: ic, run, swatch, keywords: `${title} ${group} ${keywords}`.toLowerCase() });
+  add('file-open', 'File', 'Open a photo…', 'Start a new local project from an image', 'folder', () => els.fileImport.click(), 'import upload jpg png');
+  add('file-demo', 'File', 'Try the demo valley', 'Create a fresh synthetic demo project', 'image', () => createDemo(), 'sample example synthetic');
+  if (state) {
+    add('file-save', 'File', 'Save project now', 'Flush pending changes to disk · Ctrl+S', 'shield', () => { runSync(); toast('Saved locally. Nothing leaves this device.', 'success'); }, 'sync autosave flush');
+    add('file-export', 'File', 'Export photo…', 'JPEG, PNG or WebP at full resolution · Ctrl+E', 'download', () => openExportModal(), 'download png jpeg webp save as');
+  }
+  if (state) {
+    const tabs = [
+      ['adjust', 'Adjust', 'Tone, colour, detail and frame controls', 'sliders'],
+      ['layers', 'Layers', 'Stack, blend modes, opacity and masks', 'layers'],
+      ['masks', 'Masks', 'Auto selection, object detection and brushes', 'mask'],
+      ['presets', 'Looks', 'One-click starting points you can refine', 'sparkle'],
+      ['sky', 'Sky', 'Replace the sky with an editable layer', 'cloud'],
+      ['reference', 'Tone reference', 'Match the palette and light of another photo', 'droplet'],
+    ];
+    for (const [id, label, hint, ic] of tabs) add(`tab-${id}`, 'Go to', `Go to ${label}`, hint, ic, () => openTab(id, { openDrawerOnMobile: true }), `tab panel ${id} open show`);
+    add('edit-undo', 'Edit', 'Undo', 'Step back one change · Ctrl+Z', 'undo', () => undo(), 'back revert previous');
+    add('edit-redo', 'Edit', 'Redo', 'Reapply the last undone change · Ctrl+Shift+Z', 'redo', () => redo(), 'forward again');
+    add('edit-auto-tone', 'Edit', 'Auto tone', 'Analyse the photo and set the sliders', 'sparkle', () => { openTab('adjust'); handleAction('auto-tone', tempButton()); }, 'automatic exposure ai analyse');
+    add('edit-auto-wb', 'Edit', 'Auto white balance', 'Balance temperature and tint from neutral tones', 'droplet', () => { openTab('adjust'); handleAction('auto-wb', tempButton()); }, 'wb temperature tint neutral');
+    add('edit-add-adjustment', 'Layers', 'Add an adjustment layer', 'New non-destructive tone / colour layer', 'plus', () => handleAction('add-adjustment', tempButton()), 'new layer grade');
+    add('edit-add-overlay', 'Layers', 'Add an image overlay…', 'Frame, texture or light-leak PNG', 'image', () => els.fileOverlay.click(), 'png layer texture');
+    add('edit-detect', 'Masks', 'Detect objects', 'Run YOLOv8n on-device detection', 'target', () => { openTab('masks'); setTimeout(() => { const b = $('button[data-action="detect-objects"]', els.leftPanel); if (b) b.click(); }, 80); }, 'yolo ai boxes find object');
+    add('view-compare', 'View', ui.compare ? 'Exit before / after split' : 'Before / after split', 'Drag the centre handle · /', 'split', () => toggleCompare(), 'original compare');
+    add('view-focus', 'View', ui.focus ? 'Leave Calm Focus' : 'Enter Calm Focus', 'Keep only the canvas and current tools · F', 'leaf', () => setFocus(!ui.focus), 'zen minimal hide panels');
+    add('view-fit', 'View', 'Fit photo to screen', 'Reset zoom and pan · 0', 'fit', () => resetView(), 'zoom reset');
+    add('view-motion', 'View', ui.reducedMotion ? 'Use normal motion' : 'Reduce motion', 'Minimise animations and transitions', 'leaf', () => setReducedMotion(!ui.reducedMotion), 'animation accessibility');
+  }
+  for (const t of (META?.themes || [])) {
+    add(`theme-${t.id}`, 'Theme', `Use theme: ${t.name}`, t.note, 'palette', () => { applyTheme(t.id); setStatus(`Theme: ${t.name}`); }, `appearance colours ${t.id} ${t.mode}`, t.swatch?.[1] || '');
+  }
+  add('help-open', 'Help', 'Show shortcuts & about', 'Keyboard reference and what is real under the hood', 'help', () => { togglePopover(els.popHelp, els.btnHelp); }, 'keys help about');
+  return cmds;
+}
+
+function filterCommands(query) {
+  const all = commandCatalog();
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return all;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  return all
+    .map((c) => {
+      const hay = c.keywords + ' ' + c.id;
+      if (!tokens.every((tok) => hay.includes(tok))) return null;
+      const exact = c.title.toLowerCase().includes(q) || c.id.includes(q.replace(/\s+/g, '-'));
+      const starts = c.title.toLowerCase().startsWith(q);
+      return { ...c, score: (exact ? 3 : 0) + (starts ? 2 : 0) };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 40);
+}
+
+function renderPalette() {
+  paletteItems = filterCommands(els.paletteInput.value);
+  if (paletteIndex >= paletteItems.length) paletteIndex = Math.max(0, paletteItems.length - 1);
+  let lastGroup = '';
+  let html = '';
+  if (!paletteItems.length) {
+    html = `<div class="palette-empty">${icon('search', 22)}<b>No commands match “${esc(els.paletteInput.value.trim())}”</b><span>Try “sky”, “theme blue”, “export”, “mask” or “undo”.</span></div>`;
+  }
+  paletteItems.forEach((c, i) => {
+    if (c.group !== lastGroup) { html += `<div class="palette-group" role="presentation">${esc(c.group)}</div>`; lastGroup = c.group; }
+    html += `<button type="button" class="palette-item ${i === paletteIndex ? 'active' : ''}" id="pal-opt-${i}" data-palette-index="${i}" role="option" aria-selected="${i === paletteIndex}">
+      <span class="pi-icon">${icon(c.icon, 16)}</span>
+      <span class="pi-main"><b>${esc(c.title)}</b><small>${esc(c.hint)}</small></span>
+      ${c.swatch ? `<i class="pi-swatch" style="background:${esc(c.swatch)}"></i>` : ''}
+      ${i === paletteIndex ? `<kbd>${icon('enter', 12)}</kbd>` : ''}
+    </button>`;
+  });
+  els.paletteList.innerHTML = html;
+  els.paletteInput.setAttribute('aria-activedescendant', paletteItems.length ? `pal-opt-${paletteIndex}` : '');
+  const active = $(`#pal-opt-${paletteIndex}`, els.paletteList);
+  if (active) active.scrollIntoView({ block: 'nearest' });
+}
+
+function openPalette(prefill = '') {
+  if (!META || !els.palette) return;
+  closePopovers();
+  els.palette.classList.remove('hidden');
+  els.paletteInput.value = prefill; paletteIndex = 0;
+  renderPalette();
+  els.paletteInput.focus({ preventScroll: true }); els.paletteInput.select();
+}
+function closePalette() {
+  if (!els.palette || els.palette.classList.contains('hidden')) return;
+  els.palette.classList.add('hidden');
+  els.paletteInput.value = ''; els.paletteInput.blur();
+}
+function paletteMove(delta) {
+  if (!paletteItems.length) return;
+  paletteIndex = (paletteIndex + delta + paletteItems.length) % paletteItems.length;
+  renderPalette();
+}
+function runPaletteIndex(i) {
+  const c = paletteItems[i]; if (!c) return;
+  closePalette();
+  try { c.run(); } catch (e) { toast(`Command failed: ${e.message}`, 'error'); }
+}
+function onPaletteKey(ev) {
+  if (ev.key === 'ArrowDown') { ev.preventDefault(); paletteMove(1); }
+  else if (ev.key === 'ArrowUp') { ev.preventDefault(); paletteMove(-1); }
+  else if (ev.key === 'Home') { ev.preventDefault(); paletteIndex = 0; renderPalette(); }
+  else if (ev.key === 'End') { ev.preventDefault(); paletteIndex = Math.max(0, paletteItems.length - 1); renderPalette(); }
+  else if (ev.key === 'Enter') { ev.preventDefault(); runPaletteIndex(paletteIndex); }
+  else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closePalette(); }
 }
 
 /* ------------------------------------------------------------------ export modal */
@@ -1387,9 +1620,15 @@ function onKeyDown(ev) {
   const typing = isTypingTarget(ev.target);
   const mod = ev.ctrlKey || ev.metaKey;
   if (ev.key === 'Escape') {
+    if (!els.palette.classList.contains('hidden')) { closePalette(); return; }
     closePopovers();
     if (!els.modalRoot.classList.contains('hidden')) { els.modalRoot.classList.add('hidden'); els.modalRoot.innerHTML = ''; }
     else if (window.innerWidth <= 760 && isDrawerOpen()) closeDrawer();
+    return;
+  }
+  if (mod && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault();
+    if (els.palette.classList.contains('hidden')) openPalette(); else closePalette();
     return;
   }
   if (mod && ev.key.toLowerCase() === 'z') { ev.preventDefault(); if (ev.shiftKey) redo(); else undo(); return; }
@@ -1460,6 +1699,7 @@ const ELEMENT_IDS = {
   histCanvas: 'hist-canvas', histShadow: 'hist-shadow', histClip: 'hist-clip', histHigh: 'hist-high',
   popRecent: 'pop-recent', popTheme: 'pop-theme', popHelp: 'pop-help', emptyRecents: 'empty-recents', emptyOpen: 'empty-open', emptyDemo: 'empty-demo',
   fileImport: 'file-import', fileSky: 'file-sky', fileRef: 'file-ref', fileOverlay: 'file-overlay',
+  btnPalette: 'btn-palette', statusNative: 'status-native', palette: 'palette', paletteInput: 'palette-input', paletteList: 'palette-list', paletteIcon: 'palette-icon',
 };
 async function boot() {
   for (const [key, id] of Object.entries(ELEMENT_IDS)) els[key] = document.getElementById(id);
@@ -1472,6 +1712,7 @@ async function boot() {
     toast('Backend not reachable. Start RasterGator and refresh.', 'error', 8000); return;
   }
   buildThemePopover(); buildHelpPopover();
+  renderNativeStatus();
   applyTheme(localStorage.getItem('rg-theme') || 'rastergator');
   ui.focus = localStorage.getItem('rg-focus') === '1'; document.documentElement.dataset.focus = ui.focus ? 'true' : 'false';
   ui.reducedMotion = localStorage.getItem('rg-reduced-motion') === '1'; document.documentElement.dataset.reducedMotion = ui.reducedMotion ? 'true' : 'false';
@@ -1499,6 +1740,11 @@ async function boot() {
   els.btnHelp.onclick = (ev) => { ev.stopPropagation(); togglePopover(els.popHelp, els.btnHelp); };
   els.btnRecent.onclick = async (ev) => { ev.stopPropagation(); const open = togglePopover(els.popRecent, els.btnRecent); if (open) await refreshRecents(); };
   if (els.btnDrawer) els.btnDrawer.onclick = () => { if (isDrawerOpen()) closeDrawer(); else openDrawer(); };
+  if (els.btnPalette) els.btnPalette.onclick = () => { if (els.palette.classList.contains('hidden')) openPalette(); else closePalette(); };
+  if (els.paletteInput) els.paletteInput.addEventListener('input', () => { paletteIndex = 0; renderPalette(); });
+  if (els.paletteInput) els.paletteInput.addEventListener('keydown', onPaletteKey);
+  if (els.paletteList) els.paletteList.addEventListener('click', (ev) => { const b = ev.target.closest('[data-palette-index]'); if (b) runPaletteIndex(Number(b.dataset.paletteIndex)); });
+  if (els.palette) els.palette.addEventListener('mousedown', (ev) => { if (ev.target === els.palette) closePalette(); });
   els.popTheme.onclick = (ev) => { const t = ev.target.closest('[data-theme-id]'); if (t) applyTheme(t.dataset.themeId); };
   els.popRecent.addEventListener('click', async (ev) => {
     const del = ev.target.closest('[data-del-recent]');
@@ -1537,6 +1783,46 @@ async function boot() {
   els.leftPanel.addEventListener('input', onPanelInput);
   els.leftPanel.addEventListener('change', onPanelChange);
   els.leftPanel.addEventListener('dblclick', onPanelDblClick);
+  // Fluent-style drag-to-reorder for the layer stack (grip handle). Up/Down buttons remain for keyboard/touch.
+  els.leftPanel.addEventListener('dragstart', (ev) => {
+    const handle = ev.target.closest('[data-drag-layer]');
+    if (!handle || handle.disabled) { ev.preventDefault(); return; }
+    ui.layerDrag = handle.dataset.dragLayer;
+    const row = handle.closest('.layer-row');
+    try {
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', ui.layerDrag);
+      if (row) ev.dataTransfer.setDragImage(row, 28, 24);
+    } catch (_) {}
+    setTimeout(() => { if (row) row.classList.add('dragging'); }, 0);
+  });
+  els.leftPanel.addEventListener('dragover', (ev) => {
+    if (!ui.layerDrag) return;
+    const row = ev.target.closest('.layer-row');
+    if (!row || !row.dataset.layerRow) return;
+    ev.preventDefault();
+    try { ev.dataTransfer.dropEffect = 'move'; } catch (_) {}
+    const targetId = row.dataset.layerRow;
+    if (targetId === ui.layerDrag) { row.classList.remove('drop-before', 'drop-after'); return; }
+    const rect = row.getBoundingClientRect();
+    const after = ev.clientY > rect.top + rect.height / 2 && targetId !== 'base';
+    $$('.layer-row', els.leftPanel).forEach((r) => { if (r !== row) r.classList.remove('drop-before', 'drop-after'); });
+    row.classList.toggle('drop-after', after);
+    row.classList.toggle('drop-before', !after);
+  });
+  els.leftPanel.addEventListener('drop', (ev) => {
+    if (!ui.layerDrag) return;
+    const row = ev.target.closest('.layer-row');
+    if (!row || !row.dataset.layerRow) return;
+    ev.preventDefault();
+    const targetId = row.dataset.layerRow;
+    const rect = row.getBoundingClientRect();
+    const after = ev.clientY > rect.top + rect.height / 2 && targetId !== 'base';
+    const dragId = ui.layerDrag; ui.layerDrag = null;
+    clearLayerDropMarks();
+    reorderLayers(dragId, targetId, after);
+  });
+  els.leftPanel.addEventListener('dragend', () => { ui.layerDrag = null; clearLayerDropMarks(); });
   $$('.rail-btn').forEach((b) => b.addEventListener('click', () => {
     const tab = b.dataset.tab;
     if (state && ui.tab === tab) {

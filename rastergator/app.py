@@ -20,6 +20,7 @@ from .engine import adjust as adj_engine
 from .engine import masks as mask_engine
 from .engine import pipeline
 from .engine.vision import detect_objects
+from .native_engine import native_status
 from .models import (AutoMaskRequest, AutoRequest, BrushRequest, DemoCreate, RetouchRequest, SkyRequest,
                      StateUpdate, new_id)
 from .store import DEMO_PATH, MAX_UPLOAD_BYTES, PKG_DIR, STATIC_DIR, ProjectStore
@@ -155,9 +156,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             "app": APP_NAME, "version": __version__, "local_first": True,
             "adjustments": adj_engine.ADJUSTMENT_SPECS, "tones": adj_engine.TONES,
             "presets": adj_engine.PRESETS, "blend_modes": ["normal", "multiply", "screen", "overlay", "soft_light", "darken", "lighten", "luminosity", "color"],
-            "themes": THEMES, "skies": skies,
+            "themes": THEMES, "skies": skies, "native": native_status(),
             "limits": {"max_upload_mb": 80, "max_megapixels": 80, "preview_dim": 1400},
             "shortcuts": [
+                {"keys": "Ctrl+K", "action": "Command palette"},
                 {"keys": "Ctrl+Z / Ctrl+Shift+Z", "action": "Undo / Redo"},
                 {"keys": "Ctrl+S", "action": "Save project"}, {"keys": "Ctrl+E", "action": "Export image"},
                 {"keys": "\\", "action": "Hold to see original"}, {"keys": "F", "action": "Calm Focus mode"},

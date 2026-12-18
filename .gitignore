@@ -16,6 +16,12 @@ data/
 logs/
 *.log
 
+# Native build products (rebuild with native/build.ps1 or native/build.sh; sources live in native/)
+native/build/
+rastergator/_native*.pyd
+rastergator/_native*.so
+rastergator/_native*.dylib
+
 # Test / browser artifacts
 tests/e2e/artifacts/
 test-results/
