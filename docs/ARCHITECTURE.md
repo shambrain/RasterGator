@@ -171,7 +171,7 @@ Layers are evaluated bottom → top in array order (the SPA shows the list rever
 - **Object detection:** YOLOv8n exported to ONNX, loaded with `cv2.dnn.readNetFromONNX`. Input is a 320×320 RGB blob (`swapRB=True`), output `(1, 84, 2100)` is transposed to `(2100, 84)` = 4 box coordinates + 80 COCO class scores. Boxes are scaled back to the image, filtered by confidence and class, and non-max-suppressed with `cv2.dnn.NMSBoxes` (IoU 0.45). Results are `{label, confidence, box:[x,y,w,h]}` with normalised box coordinates; sorted by confidence, capped at 12.
 - **Saliency:** `saliency_map` uses OpenCV contrib's fine-grained static saliency, normalised to `uint8`, with a Sobel-energy fallback. Used as a fallback for subject selection when no detector box exists.
 
-The model file (`static/assets/models/yolov8n.onnx`) is bundled; inference is offline. If the model is missing or fails, detection returns `[]` and the rest of the app still works. See the licence note in `LICENSE`.
+The model file (`static/assets/models/yolov8n.onnx`) is bundled; inference is offline. If the model is missing or fails, detection returns `[]` and the rest of the app still works. See the licence note in `THIRD_PARTY_NOTICES.md`.
 
 ### 4.3 Masks — `engine/masks.py`
 
@@ -384,5 +384,5 @@ Known limitations:
 
 ## 10. Third-party assets
 
-- `static/assets/models/yolov8n.onnx` — Ultralytics YOLOv8n model weights (AGPL-3.0; see `LICENSE`). Used only for on-device inference.
+- `static/assets/models/yolov8n.onnx` — Ultralytics YOLOv8n model weights (AGPL-3.0; see `THIRD_PARTY_NOTICES.md`). Used only for on-device inference.
 - Demo valley, sky plates and the app icon are part of this repository; sky and demo images are procedurally generated (`scripts/`). The icon (`rastergator.png`) is the project's own asset.

@@ -1,6 +1,26 @@
 # RasterGator
 
+[![CI](https://github.com/shambrain/RasterGator/actions/workflows/ci.yml/badge.svg)](https://github.com/shambrain/RasterGator/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/shambrain/RasterGator?label=release&color=0b3dff)](https://github.com/shambrain/RasterGator/releases)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Native](https://img.shields.io/badge/native-C%2B17%20%C2%B7%20MSVC%20%2F%20CMake-6f42c1)](native/README.md)
+[![Tests](https://img.shields.io/badge/tests-66%20native%20%C2%B7%2039%20fallback%20%C2%B7%203%20E2E-2ea043)](#testing)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 **Calm, capable photo editing — local, private and non-destructive.**
+
+> **Project dashboard:** [docs/PROGRESS.md](docs/PROGRESS.md) — feature status, verified metrics, limitations, roadmap and open issues.
+>
+> **Changes:** [CHANGELOG.md](CHANGELOG.md) · **Releases:** [v1.1.0](https://github.com/shambrain/RasterGator/releases) · **Issues:** [backlog](https://github.com/shambrain/RasterGator/issues)
+
+| App info | |
+|---|---|
+| Version / status | **1.1.0** — active · CI green on Windows and Linux |
+| Stack | Python 3.11 · FastAPI · NumPy / OpenCV / Pillow · **C++17 native kernels** (pybind11 + CMake + Visual Studio) · dependency-free ES-module SPA |
+| Storage & privacy | Local files only (`data/projects/<id>/project.json`, assets, masks, thumbnails). No accounts, cloud, telemetry or CDN |
+| Platforms | Windows (one-step launchers + Visual Studio native build), macOS, Linux; responsive desktop / tablet / phone UI |
+| Tests | 66 with native C++ core · 39 pure-Python fallback (+ 28 native parity tests skipped) · 3 optional Playwright flows |
+| License | MIT for project code · YOLOv8n model + dependencies noted in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 
 RasterGator 1.1 is a complete local-first photo editor with a deliberately simple, Fluent-inspired frontend and a real Python + C++17 image-processing backend. Layers, precise masks, sky replacement, colour-reference matching, retouching and on-device object detection all run on your computer. No accounts, no subscriptions, no cloud, no telemetry.
 
@@ -196,11 +216,24 @@ tests/                              pytest backend suite (39 tests; +27 native p
 tests/e2e/                          optional Playwright browser tests (3 flows)
 docs/RESEARCH.md                    design research, theme rationale, references
 docs/ARCHITECTURE.md                engineering deep-dive
+docs/PROGRESS.md                    progress dashboard: features, metrics, limitations, roadmap
 docs/screenshots/                   screenshots used in this README
+CHANGELOG.md                        release history (Keep a Changelog)
+THIRD_PARTY_NOTICES.md              model + dependency licenses
 .vscode/                            launch configs, tasks (incl. native build), test settings
 requirements.txt                    runtime dependencies (+ pybind11 for the optional native build)
 requirements-dev.txt                + pytest, httpx, playwright
 ```
+
+### For reviewers: where to look
+
+| Goal | Start here |
+|---|---|
+| Product / UX assessment | This README, [docs/RESEARCH.md](docs/RESEARCH.md), screenshots above |
+| Current progress, metrics, risks, roadmap | [docs/PROGRESS.md](docs/PROGRESS.md) and [GitHub issues](https://github.com/shambrain/RasterGator/issues) |
+| Engineering & API review | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| C++ / Visual Studio review | [native/README.md](native/README.md), `native/src/rastergator_native.cpp`, `tests/test_native.py` |
+| Release history | [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/shambrain/RasterGator/releases) |
 
 ## Testing
 
@@ -235,7 +268,7 @@ GitHub Actions runs on Ubuntu and Windows: first the pure-Python fallback suite,
 - **Native parity nuance:** the grain slider uses a C++ `mt19937` noise field rather than NumPy's generator, so grain texture is statistically identical but not bit-identical; all other adjustments and blend modes stay within 1–5 levels of the Python reference. Native kernels are optional; the Python path always works.
 - **AI assistance is classical + small-model:** YOLOv8n at 320 px for detection, GrabCut and colour heuristics for sky/subject/object masks, Haar cascades for faces, OpenCV Telea inpainting for retouch. Tricky photos may need a brush stroke; that is exactly why masks stay editable and visible.
 - **Undo history, multi-tab editing and RAW/HDR** are out of scope for 1.x. Concurrent tabs editing the same project use last-write-wins.
-- **Third-party model:** the bundled `yolov8n.onnx` is from Ultralytics (AGPL-3.0); see [LICENSE](LICENSE). All other code and the native C++ sources in this repository are MIT-licensed. The demo and sky images are procedurally generated and contain no personal photos.
+- **Third-party model:** the bundled `yolov8n.onnx` is from Ultralytics (AGPL-3.0); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). All other code and the native C++ sources in this repository are MIT-licensed. The demo and sky images are procedurally generated and contain no personal photos.
 
 ## Design research & credits
 
@@ -250,4 +283,4 @@ Built with Python, FastAPI, OpenCV, NumPy, Pillow and Pydantic. Native kernels u
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The bundled YOLOv8n ONNX model retains its own license (Ultralytics, AGPL-3.0).
+MIT — see [LICENSE](LICENSE). Third-party components, including the bundled YOLOv8n ONNX model (Ultralytics, AGPL-3.0), are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
