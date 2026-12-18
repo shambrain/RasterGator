@@ -1,0 +1,494 @@
+"""FastAPI application for RasterGator — local-first, non-destructive photo editor."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from collections import OrderedDict
+from typing import Optional
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+
+from . import APP_NAME, __version__
+from .engine import adjust as adj_engine
+from .engine import masks as mask_engine
+from .engine import pipeline
+from .engine.vision import detect_objects
+from .models import (AutoMaskRequest, AutoRequest, BrushRequest, DemoCreate, RetouchRequest, SkyRequest,
+                     StateUpdate, new_id)
+from .store import DEMO_PATH, MAX_UPLOAD_BYTES, PKG_DIR, STATIC_DIR, ProjectStore
+
+REPO_ROOT = os.path.dirname(PKG_DIR)
+
+THEMES = [
+    {"id": "rastergator", "name": "RasterGator Day", "mode": "light", "note": "Default — crisp paper-white surfaces with the icon's electric blue → mint palette.",
+     "swatch": ["#F5F8FF", "#0B3DFF", "#0C8BF5", "#12B8B2", "#18D892", "#5BE37B"]},
+    {"id": "blue-hour", "name": "Blue Hour", "mode": "dark", "note": "Deep navy surfaces and soft cyan accents for late, low-light sessions.",
+     "swatch": ["#0B1220", "#13233D", "#6FC3FF", "#43D9C6", "#E8F2FF"]},
+    {"id": "paper-calm", "name": "Paper Calm", "mode": "light", "note": "Warm, low-blue paper tones that ease long evening editing.",
+     "swatch": ["#F7F2E8", "#FFFDF7", "#7A5C3E", "#C77D4A", "#4E7C6A"]},
+    {"id": "forest-mist", "name": "Forest Mist", "mode": "light", "note": "Sage and eucalyptus greens for a quiet, grounded workspace.",
+     "swatch": ["#F1F6F1", "#DDEBE0", "#2F6B55", "#5E9C82", "#1F4538"]},
+    {"id": "slate-studio", "name": "Slate Studio", "mode": "dark", "note": "Neutral graphite calibrated for colour judgement without tinted UI.",
+     "swatch": ["#15181C", "#23272E", "#D7DCE2", "#8FA3B8", "#4F8CFF"]},
+    {"id": "midnight-contrast", "name": "Midnight Contrast", "mode": "dark", "note": "High-contrast black and cyan for glare, fatigue and deadline crunch.",
+     "swatch": ["#000000", "#0A0F14", "#7DF9FF", "#FFFFFF", "#FFD166"]},
+]
+
+
+class RenderCache:
+    def __init__(self, limit: int = 40):
+        self.limit = limit
+        self.data: "OrderedDict[str, bytes]" = OrderedDict()
+
+    def get(self, key: str):
+        if key in self.data:
+            self.data.move_to_end(key)
+            return self.data[key]
+        return None
+
+    def put(self, key: str, val: bytes):
+        self.data[key] = val
+        self.data.move_to_end(key)
+        while len(self.data) > self.limit:
+            self.data.popitem(last=False)
+
+    def clear(self):
+        self.data.clear()
+
+
+def _read_upload(up: UploadFile) -> bytes:
+    data = up.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "File is too large (max 80 MB)")
+    if not data:
+        raise HTTPException(400, "Empty upload")
+    return data
+
+
+def _encode(bgr: np.ndarray, fmt: str, quality: int = 92) -> tuple[bytes, str]:
+    fmt = (fmt or "jpeg").lower()
+    if fmt in ("jpg", "jpeg"):
+        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(np.clip(quality, 30, 100)), cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
+        return buf.tobytes(), "image/jpeg"
+    if fmt == "webp":
+        ok, buf = cv2.imencode(".webp", bgr, [cv2.IMWRITE_WEBP_QUALITY, int(np.clip(quality, 30, 100))])
+        return buf.tobytes(), "image/webp"
+    ok, buf = cv2.imencode(".png", bgr, [cv2.IMWRITE_PNG_COMPRESSION, 4])
+    return buf.tobytes(), "image/png"
+
+
+def _base_bgr(store: ProjectStore, doc: dict) -> np.ndarray:
+    path = pipeline.resolve_asset_path(doc.get("base_asset"), store.assets_dir(doc["id"]))
+    if not path or not os.path.exists(path):
+        raise HTTPException(404, "Base image asset missing")
+    bgr = pipeline._bgr8(pipeline.load_image_any(path))
+    W, H = doc["canvas"]["width"], doc["canvas"]["height"]
+    if bgr.shape[1] != W or bgr.shape[0] != H:
+        bgr = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA)
+    return bgr
+
+
+def _find_layer(doc: dict, layer_id: str | None) -> dict:
+    lid = layer_id or doc.get("selected_layer") or (doc["layers"][0]["id"] if doc.get("layers") else None)
+    for layer in doc.get("layers", []):
+        if layer.get("id") == lid:
+            return layer
+    if doc.get("layers"):
+        return doc["layers"][0]
+    raise HTTPException(400, "No layer available")
+
+
+def _state_hash(doc: dict, extra: str = "") -> str:
+    core = {k: doc.get(k) for k in ("base_asset", "layers", "transform", "canvas")}
+    raw = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "|" + extra
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def create_app(data_dir: str | None = None) -> FastAPI:
+    app = FastAPI(title=APP_NAME, version=__version__, docs_url="/api/docs", redoc_url=None, openapi_url="/api/openapi.json")
+    store = ProjectStore(data_dir or os.environ.get("RASTERGATOR_DATA") or os.path.join(REPO_ROOT, "data"))
+    cache = RenderCache()
+    app.state.store = store
+    app.state.cache = cache
+
+    if os.path.isdir(os.path.join(STATIC_DIR, "assets")):
+        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.exception_handler(ValueError)
+    async def _value_error(request: Request, exc: ValueError):
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(FileNotFoundError)
+    async def _not_found(request: Request, exc: FileNotFoundError):
+        return JSONResponse(status_code=404, content={"detail": "Not found"})
+
+    # ------------------------------------------------------------------ pages / meta
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(os.path.join(STATIC_DIR, "index.html"), headers={"Cache-Control": "no-cache"})
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        return FileResponse(os.path.join(STATIC_DIR, "img", "rastergator.png"), media_type="image/png")
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "app": APP_NAME, "version": __version__}
+
+    @app.get("/api/meta")
+    def meta():
+        skies = []
+        sdir = os.path.join(STATIC_DIR, "assets", "skies")
+        if os.path.isdir(sdir):
+            for name in sorted(os.listdir(sdir)):
+                if name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    skies.append({"id": f"builtin:{name}", "name": os.path.splitext(name)[0].replace("_", " ").title(),
+                                  "url": f"/static/assets/skies/{name}"})
+        return {
+            "app": APP_NAME, "version": __version__, "local_first": True,
+            "adjustments": adj_engine.ADJUSTMENT_SPECS, "tones": adj_engine.TONES,
+            "presets": adj_engine.PRESETS, "blend_modes": ["normal", "multiply", "screen", "overlay", "soft_light", "darken", "lighten", "luminosity", "color"],
+            "themes": THEMES, "skies": skies,
+            "limits": {"max_upload_mb": 80, "max_megapixels": 80, "preview_dim": 1400},
+            "shortcuts": [
+                {"keys": "Ctrl+Z / Ctrl+Shift+Z", "action": "Undo / Redo"},
+                {"keys": "Ctrl+S", "action": "Save project"}, {"keys": "Ctrl+E", "action": "Export image"},
+                {"keys": "\\", "action": "Hold to see original"}, {"keys": "F", "action": "Calm Focus mode"},
+                {"keys": "B / R", "action": "Mask brush / Retouch tool"},
+                {"keys": "V", "action": "Select & pan tool"},
+                {"keys": "A / L / M / P / K / T", "action": "Adjust, Layers, Masks, Looks, Sky, Tone reference"},
+                {"keys": "/", "action": "Toggle Before / After split"},
+                {"keys": "Scroll · + / − / 0", "action": "Zoom in, out and fit to screen"},
+                {"keys": "[ / ]", "action": "Brush size"},
+            ],
+        }
+
+    # ------------------------------------------------------------------ project list / create
+    @app.get("/api/projects")
+    def list_projects():
+        return {"projects": store.list()}
+
+    @app.post("/api/projects", status_code=201)
+    def create_project(file: UploadFile = File(...), name: Optional[str] = Form(default=None)):
+        data = _read_upload(file)
+        doc = store.create_from_bytes(data, file.filename or "photo", name)
+        return doc
+
+    @app.post("/api/projects/demo", status_code=201)
+    def create_demo(body: DemoCreate | None = None):
+        doc = store.create_demo((body.name if body else "RasterGator Demo Valley"))
+        return doc
+
+    @app.get("/api/projects/{pid}")
+    def get_project(pid: str):
+        return store.get(pid)
+
+    @app.put("/api/projects/{pid}")
+    def update_project(pid: str, body: StateUpdate):
+        doc = store.get(pid)
+        # Never trust arbitrary asset names from the client
+        if body.base_asset:
+            cand = pipeline.resolve_asset_path(body.base_asset, store.assets_dir(pid))
+            if not cand or not os.path.exists(cand):
+                raise HTTPException(400, "Base asset is not part of this project")
+        doc["name"] = body.name if body.name is not None else doc.get("name", "Untitled")
+        doc["layers"] = [layer.model_dump() for layer in body.layers]
+        if not doc["layers"]:
+            raise HTTPException(400, "At least one adjustment layer is required")
+        ids = [l["id"] for l in doc["layers"]]
+        if len(set(ids)) != len(ids):
+            raise HTTPException(400, "Layer ids must be unique")
+        for layer in doc["layers"]:
+            if layer.get("type") == "sky" and layer.get("sky_asset"):
+                if not str(layer["sky_asset"]).startswith("builtin:"):
+                    p = pipeline.resolve_asset_path(layer["sky_asset"], store.assets_dir(pid))
+                    if not p or not os.path.exists(p):
+                        raise HTTPException(400, "Sky asset missing")
+            if layer.get("reference_asset"):
+                p = pipeline.resolve_asset_path(layer["reference_asset"], store.assets_dir(pid))
+                if not p or not os.path.exists(p):
+                    raise HTTPException(400, "Reference asset missing")
+            if layer.get("image_asset"):
+                p = pipeline.resolve_asset_path(layer["image_asset"], store.assets_dir(pid))
+                if not p or not os.path.exists(p):
+                    raise HTTPException(400, "Overlay asset missing")
+        doc["selected_layer"] = body.selected_layer or (doc["layers"][-1]["id"] if doc["layers"] else None)
+        doc["transform"] = body.transform.model_dump()
+        if body.base_asset:
+            doc["base_asset"] = body.base_asset
+        store.save(doc)
+        cache.clear()
+        return doc
+
+    @app.delete("/api/projects/{pid}")
+    def delete_project(pid: str):
+        store.get(pid)
+        store.delete(pid)
+        cache.clear()
+        return {"ok": True}
+
+    @app.get("/api/projects/{pid}/thumb")
+    def project_thumb(pid: str):
+        store.get(pid)
+        p = store.thumb_path(pid)
+        if not os.path.exists(p):
+            store.refresh_thumb(store.get(pid))
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    # ------------------------------------------------------------------ render / export / histogram
+    @app.get("/api/projects/{pid}/render")
+    def render_project(pid: str, max_dim: int = Query(default=1400, ge=200, le=4096),
+                       format: str = Query(default="jpeg"), quality: int = Query(default=92, ge=40, le=100)):
+        doc = store.get(pid)
+        extra = f"preview:{max_dim}:{format}:{quality}"
+        key = pid + ":" + _state_hash(doc, extra)
+        cached = cache.get(key)
+        if cached is None:
+            im = pipeline.render_document(doc, store.assets_dir(pid), store.masks_dir(pid), max_dim=max_dim)
+            cached, _ = _encode(im, format, quality)
+            cache.put(key, cached)
+        mt = "image/png" if format == "png" else ("image/webp" if format == "webp" else "image/jpeg")
+        return Response(content=cached, media_type=mt, headers={"Cache-Control": "no-store", "X-RasterGator-State": _state_hash(doc)})
+
+    @app.get("/api/projects/{pid}/export")
+    def export_project(pid: str, format: str = Query(default="jpeg"), quality: int = Query(default=95, ge=40, le=100)):
+        doc = store.get(pid)
+        im = pipeline.render_document(doc, store.assets_dir(pid), store.masks_dir(pid), max_dim=None)
+        data, mt = _encode(im, format, quality)
+        ext = {"jpeg": "jpg", "png": "png", "webp": "webp"}.get(format, "jpg")
+        base = re.sub(r"[^A-Za-z0-9_\-]+", "_", doc.get("name", "RasterGator"))[:60].strip("_") or "RasterGator"
+        return Response(content=data, media_type=mt, headers={
+            "Content-Disposition": f'attachment; filename="{base}_rastergator.{ext}"', "Cache-Control": "no-store"})
+
+    @app.get("/api/projects/{pid}/assets/{name}")
+    def get_asset(pid: str, name: str):
+        store.get(pid)
+        safe = os.path.basename(name)
+        if not safe or safe != name:
+            raise HTTPException(404, "Asset not found")
+        p = os.path.join(store.assets_dir(pid), safe)
+        if not os.path.exists(p):
+            raise HTTPException(404, "Asset not found")
+        return FileResponse(p, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/projects/{pid}/original")
+    def original_preview(pid: str, max_dim: int = Query(default=1400, ge=200, le=4096)):
+        doc = store.get(pid)
+        p = pipeline.resolve_asset_path(doc.get("original_asset", "asset:source.png"), store.assets_dir(pid))
+        if not p or not os.path.exists(p):
+            raise HTTPException(404, "Original asset missing")
+        im = pipeline._bgr8(pipeline.load_image_any(p))
+        im = pipeline.apply_transform(im, doc.get("transform"))
+        h, w = im.shape[:2]
+        if max(h, w) > max_dim:
+            s = max_dim / float(max(h, w)); im = cv2.resize(im, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
+        data, mt = _encode(im, "jpeg", 91)
+        return Response(content=data, media_type=mt, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/projects/{pid}/histogram")
+    def project_histogram(pid: str, max_dim: int = Query(default=720, ge=200, le=1600)):
+        doc = store.get(pid)
+        im = pipeline.render_document(doc, store.assets_dir(pid), store.masks_dir(pid), max_dim=max_dim)
+        return {"histogram": pipeline.histogram_data(im), "width": im.shape[1], "height": im.shape[0], "source_width": doc["canvas"]["width"], "source_height": doc["canvas"]["height"]}
+
+    # ------------------------------------------------------------------ AI assistant tools
+    @app.post("/api/projects/{pid}/auto")
+    def auto_tool(pid: str, body: AutoRequest):
+        doc = store.get(pid)
+        im = pipeline.render_document(doc, store.assets_dir(pid), store.masks_dir(pid), max_dim=1000)
+        if body.mode == "wb":
+            hints = adj_engine.auto_wb(im)
+        else:
+            hints = adj_engine.auto_tone(im)
+        return {"mode": body.mode, "adjustments": hints}
+
+    @app.post("/api/projects/{pid}/detect")
+    def detect(pid: str):
+        doc = store.get(pid)
+        im = pipeline.render_document(doc, store.assets_dir(pid), store.masks_dir(pid), max_dim=1400)
+        dets = detect_objects(im, conf=0.32)
+        return {"detections": dets, "width": im.shape[1], "height": im.shape[0]}
+
+    @app.post("/api/projects/{pid}/mask/auto")
+    def auto_mask(pid: str, body: AutoMaskRequest):
+        doc = store.get(pid)
+        layer = _find_layer(doc, body.layer_id)
+        base = _base_bgr(store, doc)
+        H, W = base.shape[:2]
+        boxes = []
+        if body.kind == "sky":
+            m = mask_engine.mask_sky(base, feather=body.feather)
+        elif body.kind == "subject":
+            m = mask_engine.mask_subject(base, feather=body.feather)
+        elif body.kind == "background":
+            m = mask_engine.mask_background(base, feather=body.feather)
+        elif body.kind == "skin":
+            m = mask_engine.mask_skin(base, feather=body.feather)
+        elif body.kind == "faces":
+            m, boxes = mask_engine.mask_faces(base, feather=max(1.0, body.feather))
+        elif body.kind == "object":
+            if not body.box or len(body.box) != 4:
+                raise HTTPException(400, "Object mask requires box [x, y, w, h] (normalised)")
+            m = mask_engine.mask_object_box(base, body.box, feather=body.feather)
+        else:
+            raise HTTPException(400, "Unknown mask kind")
+        mask_id = store.save_mask(pid, m, prefix=body.kind)
+        layer["mask"] = mask_id
+        doc["selected_layer"] = layer["id"]
+        doc["ai"] = doc.get("ai", {})
+        doc["ai"]["last_auto_mask"] = {"kind": body.kind, "mask_id": mask_id}
+        if boxes:
+            doc["ai"]["detections"] = boxes
+        store.save(doc)
+        cache.clear()
+        return {"project": doc, "mask_id": mask_id, "mask_url": f"/api/projects/{pid}/masks/{mask_id}", "covers": round(float((m > 127).mean()), 4), "boxes": boxes}
+
+    @app.post("/api/projects/{pid}/mask/brush")
+    def brush_mask(pid: str, body: BrushRequest):
+        doc = store.get(pid)
+        layer = _find_layer(doc, body.layer_id)
+        W, H = doc["canvas"]["width"], doc["canvas"]["height"]
+        mid = body.mask_id or layer.get("mask")
+        old = store.load_mask(pid, mid) if mid else None
+        strokes = [s.model_dump() for s in body.strokes]
+        if not strokes:
+            raise HTTPException(400, "No brush strokes supplied")
+        m = mask_engine.apply_strokes(old, W, H, strokes)
+        if body.feather > 0:
+            s = max(0.5, body.feather * max(W, H) / 1000.0)
+            m = cv2.GaussianBlur(m, (0, 0), s)
+        new_id = store.save_mask(pid, m, prefix="brush")
+        layer["mask"] = new_id
+        doc["selected_layer"] = layer["id"]
+        store.save(doc)
+        cache.clear()
+        return {"project": doc, "mask_id": new_id, "mask_url": f"/api/projects/{pid}/masks/{new_id}"}
+
+    @app.get("/api/projects/{pid}/masks/{mask_id}")
+    def get_mask(pid: str, mask_id: str):
+        store.get(pid)
+        p = store.mask_path(pid, mask_id)
+        if not os.path.exists(p):
+            raise HTTPException(404, "Mask not found")
+        return FileResponse(p, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/projects/{pid}/retouch")
+    def retouch(pid: str, body: RetouchRequest):
+        doc = store.get(pid)
+        if not body.strokes:
+            raise HTTPException(400, "No retouch strokes supplied")
+        base = _base_bgr(store, doc)
+        H, W = base.shape[:2]
+        m = mask_engine.apply_strokes(None, W, H, [s.model_dump() for s in body.strokes])
+        if (m > 8).sum() < 4:
+            raise HTTPException(400, "Retouch brush area is empty")
+        # dilate slightly to swallow edge pixels
+        k = max(1, body.radius // 2 * 2 + 1)
+        m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        healed = cv2.inpaint(base, (m > 8).astype(np.uint8) * 255, body.radius, cv2.INPAINT_TELEA)
+        # save at native canvas size, even when base had been resized
+        Wc, Hc = doc["canvas"]["width"], doc["canvas"]["height"]
+        if healed.shape[1] != Wc or healed.shape[0] != Hc:
+            healed = cv2.resize(healed, (Wc, Hc), interpolation=cv2.INTER_CUBIC)
+        aid = f"retouch_{new_id()}.png"
+        cv2.imwrite(os.path.join(store.assets_dir(pid), aid), healed, [cv2.IMWRITE_PNG_COMPRESSION, 4])
+        doc["base_asset"] = f"asset:{aid}"
+        doc["retouched"] = True
+        store.save(doc)
+        cache.clear()
+        return {"project": doc, "base_asset": doc["base_asset"]}
+
+    # ------------------------------------------------------------------ sky replacement
+    def _add_sky_layer(pid: str, doc: dict, sky_asset: str, strength: float, feather: float, flip: bool, name: str | None):
+        base = _base_bgr(store, doc)
+        sky_mask = mask_engine.mask_sky(base, feather=0.0)
+        mask_id = store.save_mask(pid, sky_mask, prefix="sky")
+        layer = {
+            "id": new_id("l_"), "type": "sky", "name": name or "Sky Replacement", "visible": True, "opacity": 1.0,
+            "blend_mode": "normal", "mask": mask_id, "adjustments": adj_engine.default_adjustments(),
+            "sky_asset": sky_asset, "sky_strength": float(strength), "sky_feather": float(feather), "sky_flip": bool(flip),
+        }
+        doc["layers"].append(layer)
+        doc["selected_layer"] = layer["id"]
+        store.save(doc)
+        cache.clear()
+        return doc, mask_id
+
+    @app.post("/api/projects/{pid}/sky")
+    def add_sky(pid: str, body: SkyRequest):
+        doc = store.get(pid)
+        asset = body.sky_asset
+        if asset.startswith("builtin:"):
+            p = pipeline.resolve_asset_path(asset, store.assets_dir(pid), bundled_sky=True)
+        else:
+            p = pipeline.resolve_asset_path(asset, store.assets_dir(pid))
+        if not p or not os.path.exists(p):
+            raise HTTPException(400, "Sky asset not found")
+        doc, mid = _add_sky_layer(pid, doc, asset, body.strength, body.feather, body.flip, body.name)
+        return {"project": doc, "mask_id": mid, "mask_url": f"/api/projects/{pid}/masks/{mid}"}
+
+    @app.post("/api/projects/{pid}/sky/upload")
+    def upload_sky(pid: str, file: UploadFile = File(...), strength: float = Form(default=100.0),
+                   feather: float = Form(default=1.5), flip: bool = Form(default=False), name: Optional[str] = Form(default=None)):
+        store.get(pid)
+        data = _read_upload(file)
+        asset = store.add_asset_bytes(pid, data, prefix="sky", ext="jpg", max_side=2400)
+        doc = store.get(pid)
+        doc, mid = _add_sky_layer(pid, doc, asset, strength, feather, flip, name or "Custom Sky")
+        return {"project": doc, "mask_id": mid, "mask_url": f"/api/projects/{pid}/masks/{mid}"}
+
+    # ------------------------------------------------------------------ reference / overlay
+    @app.post("/api/projects/{pid}/reference")
+    def add_reference(pid: str, file: UploadFile = File(...), name: Optional[str] = Form(default=None)):
+        doc = store.get(pid)
+        data = _read_upload(file)
+        asset = store.add_asset_bytes(pid, data, prefix="ref", ext="jpg", max_side=1200)
+        layer = {
+            "id": new_id("l_"), "type": "adjustment", "name": name or "Reference Tone", "visible": True, "opacity": 1.0,
+            "blend_mode": "normal", "mask": None, "adjustments": {**adj_engine.default_adjustments(), "reference_strength": 75},
+            "reference_asset": asset,
+        }
+        doc["layers"].append(layer)
+        doc["selected_layer"] = layer["id"]
+        store.save(doc)
+        cache.clear()
+        return doc
+
+    @app.post("/api/projects/{pid}/overlay")
+    def add_overlay(pid: str, file: UploadFile = File(...), name: Optional[str] = Form(default=None)):
+        doc = store.get(pid)
+        data = _read_upload(file)
+        ext = "png" if (file.filename or "").lower().endswith(".png") else ("webp" if (file.filename or "").lower().endswith(".webp") else "png")
+        asset = store.add_asset_bytes(pid, data, prefix="overlay", ext=ext)
+        layer = {
+            "id": new_id("l_"), "type": "image", "name": name or "Image Layer", "visible": True, "opacity": 0.85,
+            "blend_mode": "normal", "mask": None, "adjustments": adj_engine.default_adjustments(), "image_asset": asset,
+        }
+        doc["layers"].append(layer)
+        doc["selected_layer"] = layer["id"]
+        store.save(doc)
+        cache.clear()
+        return doc
+
+    @app.get("/api/skies")
+    def skies():
+        return meta()["skies"]
+
+    # Serve SPA for extensionless frontend routes if added later
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_fallback(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(404, "Not found")
+        return FileResponse(os.path.join(STATIC_DIR, "index.html"), headers={"Cache-Control": "no-cache"})
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rastergator"
+version = "1.0.0"
+description = "Calm, local-first, non-destructive photo editor with real layers, masks, object detection, sky replacement and colour reference matching."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "RasterGator contributors" }]
+keywords = ["photo-editor", "local-first", "opencv", "fastapi", "layers", "masks", "yolo"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Topic :: Multimedia :: Graphics",
+]
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "python-multipart>=0.0.9",
+  "pillow>=10.4",
+  "numpy>=1.26",
+  "opencv-contrib-python-headless>=4.10",
+  "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "httpx>=0.27", "playwright>=1.45"]
+
+[project.scripts]
+rastergator = "rastergator.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["rastergator*"]
+
+[tool.setuptools.package-data]
+rastergator = ["static/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "e2e: browser UI tests (set RG_E2E=1 and install Playwright/Chrome to run)",
+]
+filterwarnings = ["ignore::DeprecationWarning"]

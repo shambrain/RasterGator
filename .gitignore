@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local projects, edits and masks (never commit personal photos or session data)
+data/
+*.tmp
+logs/
+*.log
+
+# Test / browser artifacts
+tests/e2e/artifacts/
+test-results/
+playwright-report/
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+*.swp

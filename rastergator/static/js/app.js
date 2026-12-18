@@ -1,0 +1,1619 @@
+import { icon } from './icons.js';
+
+/* ============================================================================
+   RasterGator frontend — slim, dependency-free controller for the local API.
+   ========================================================================== */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const clone = (o) => JSON.parse(JSON.stringify(o));
+const uid = (p = 'l_') => p + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const els = {};
+let META = null;
+let state = null;
+let recents = [];
+let history = [];
+let redoStack = [];
+let syncPromise = null;
+let pendingSync = false;
+let syncTimer = null;
+let lastRecentsRefresh = 0;
+let sessionStart = Date.now();
+let lastHist = null;
+
+const ui = {
+  tab: 'adjust',
+  zoom: 1, panX: 0, panY: 0,
+  tool: 'select', maskMode: 'add',
+  brushSize: 64, brushHardness: 65, maskFeather: 2,
+  retouchRadius: 6,
+  showMask: true, showDetections: true,
+  detections: [],
+  compare: false, split: 0.5, beforeHold: false,
+  focus: false, reducedMotion: false,
+  activeSlider: null, activeProp: null,
+  previewBitmap: null, beforeBitmap: null, beforeKey: '',
+  previewSeq: 0, loadingCount: 0, loadingTimer: null,
+  maskCache: new Map(),
+  draft: null, cursor: null, panning: null, splitDrag: null,
+  spaceDown: false, boxRects: [],
+  skyStrength: 100, skyFeather: 1.5, skyFlip: false,
+  dragDepth: 0, lastRenderMs: 0,
+  drawerOpen: true,
+};
+
+/* ------------------------------------------------------------------ tiny API */
+async function api(path, options = {}) {
+  const opts = { ...options };
+  if (opts.body && !(opts.body instanceof FormData) && typeof opts.body !== 'string') {
+    opts.body = JSON.stringify(opts.body);
+    opts.headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  }
+  const res = await fetch(path, opts);
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try { const j = await res.json(); if (j.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (_) {}
+    throw new Error(detail);
+  }
+  const ct = res.headers.get('content-type') || '';
+  return ct.includes('application/json') ? res.json() : res;
+}
+const pid = () => state?.id;
+
+/* ------------------------------------------------------------------ toast */
+function toast(message, kind = 'info', timeout = 3600) {
+  const wrap = els.toasts;
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  const ic = kind === 'error' ? 'info' : kind === 'success' ? 'check' : 'leaf';
+  el.innerHTML = `${icon(ic, 17)}<div>${esc(message)}</div>`;
+  wrap.appendChild(el);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 240); }, timeout);
+}
+function setStatus(msg) { if (els.statusMessage) els.statusMessage.textContent = msg; }
+function setCalmMessage(msg) { if (els.calmMessage) els.calmMessage.textContent = msg; }
+
+/* ------------------------------------------------------------------ snapshot / history */
+function snapshot() {
+  return clone({ layers: state.layers, selected_layer: state.selected_layer, transform: state.transform, base_asset: state.base_asset });
+}
+function pushHistory() {
+  if (!state) return;
+  history.push(snapshot());
+  if (history.length > 45) history.shift();
+  redoStack = [];
+  updateHistoryButtons();
+}
+function popHistory() { history.pop(); updateHistoryButtons(); }
+function applySnapshot(snap) {
+  state.layers = clone(snap.layers);
+  state.selected_layer = snap.selected_layer;
+  state.transform = clone(snap.transform);
+  state.base_asset = snap.base_asset;
+  ui.activeSlider = null; ui.activeProp = null;
+  invalidateViewCaches(true);
+}
+function updateHistoryButtons() {
+  els.btnUndo.disabled = !state || history.length === 0;
+  els.btnRedo.disabled = !state || redoStack.length === 0;
+}
+async function undo() {
+  if (!state || !history.length) return;
+  redoStack.push(snapshot());
+  applySnapshot(history.pop());
+  renderAll(); setStatus('Undid last change'); await runSync();
+  setCalmMessage('Undone. Take your time — every step is reversible.');
+}
+async function redo() {
+  if (!state || !redoStack.length) return;
+  history.push(snapshot());
+  applySnapshot(redoStack.pop());
+  renderAll(); setStatus('Redid change'); await runSync();
+}
+function invalidateViewCaches(clearBefore = true) {
+  ui.maskCache.clear();
+  if (clearBefore) ui.beforeBitmap = null;
+  if (state && !isIdentityTransform()) { ui.detections = []; ui.tool = 'select'; ui.draft = null; }
+}
+
+/* ------------------------------------------------------------------ project load */
+function adoptDoc(doc, { preserveView = false } = {}) {
+  const prev = state;
+  const switching = !prev || prev.id !== doc.id;
+  // Backend tools return the stored document. Keep the layer the user has selected locally unless the
+  // server just added a new layer (sky / reference / overlay) that should become the selection.
+  if (preserveView && !switching && prev.selected_layer) {
+    const prevIds = new Set(prev.layers.map(l => l.id));
+    const serverSel = doc.selected_layer;
+    const serverIsNew = serverSel && !prevIds.has(serverSel) && (doc.layers || []).some(l => l.id === serverSel);
+    const keepLocal = (doc.layers || []).some(l => l.id === prev.selected_layer);
+    if (!serverIsNew && keepLocal) doc.selected_layer = prev.selected_layer;
+  }
+  state = doc;
+  if (!state.ai) state.ai = {};
+  if (!preserveView || switching) {
+    ui.zoom = 1; ui.panX = 0; ui.panY = 0; ui.tool = 'select'; ui.draft = null; ui.cursor = null;
+    ui.compare = false; ui.beforeBitmap = null; ui.beforeKey = '';
+    ui.detections = Array.isArray(state.ai.detections) ? state.ai.detections : [];
+    if (switching) {
+      ui.previewBitmap = null;
+      els.canvasStack?.classList.add('hidden');
+    }
+  } else {
+    ui.detections = Array.isArray(state.ai.detections) ? state.ai.detections : ui.detections;
+  }
+  ui.activeSlider = null; ui.activeProp = null;
+  ui.maskCache.clear();
+  els.docName.value = state.name || 'Untitled';
+  if (switching) sessionStart = Date.now();
+}
+
+async function openProject(id) {
+  try {
+    if (state) await flushSync();
+    setLoading(true, 'Opening project…');
+    const doc = await api(`/api/projects/${id}`);
+    history = []; redoStack = []; ui.activeSlider = null;
+    adoptDoc(doc);
+    ui.tab = 'adjust';
+    location.hash = `#p/${id}`;
+    els.emptyState.classList.add('hidden');
+    els.canvasStack.classList.remove('hidden');
+    els.stageHint.classList.remove('hidden');
+    closePopovers();
+    if (window.innerWidth <= 760) closeDrawer();
+    renderAll();
+    setSaveState('saved');
+    await loadPreview();
+    await loadHistogram();
+    setCalmMessage('Take your time. Nothing here is final until you export.');
+    setStatus(`Opened ${doc.name}`);
+  } catch (e) { toast(`Could not open project: ${e.message}`, 'error'); }
+  finally { setLoading(false); drawAll(); }
+}
+
+async function createFromFile(file) {
+  if (!file) return;
+  if (!/^image\//i.test(file.type || '') && !/\.(jpe?g|png|webp|tiff?|bmp|gif)$/i.test(file.name || '')) {
+    toast('That file is not an image. Try JPEG, PNG, WebP, TIFF or BMP.', 'info'); return;
+  }
+  try {
+    if (state) await flushSync();
+    setLoading(true, 'Reading photo…');
+    const fd = new FormData(); fd.append('file', file);
+    const doc = await api('/api/projects', { method: 'POST', body: fd });
+    history = []; redoStack = [];
+    await finishNewProject(doc);
+    refreshRecents(true);
+  } catch (e) { toast(e.message, 'error'); setStatus('Import failed'); }
+  finally { setLoading(false); }
+}
+async function createDemo() {
+  try {
+    if (state) await flushSync();
+    setLoading(true, 'Preparing the demo valley…');
+    const doc = await api('/api/projects/demo', { method: 'POST', body: {} });
+    history = []; redoStack = [];
+    await finishNewProject(doc);
+    refreshRecents(true);
+  } catch (e) { toast(e.message, 'error'); setLoading(false); }
+}
+async function finishNewProject(doc) {
+  adoptDoc(doc);
+  ui.tab = 'adjust';
+  location.hash = `#p/${doc.id}`;
+  els.emptyState.classList.add('hidden');
+  els.canvasStack.classList.remove('hidden');
+  els.stageHint.classList.remove('hidden');
+  closePopovers();
+  if (window.innerWidth <= 760) closeDrawer();
+  renderAll();
+  setSaveState('saved');
+  await loadPreview(); await loadHistogram();
+  setStatus(`Ready — ${doc.canvas.width} × ${doc.canvas.height}`);
+  setCalmMessage('A fresh canvas. Your original is safe — edit freely, undo anything.');
+}
+
+/* ------------------------------------------------------------------ sync / preview / histogram */
+function setSaveState(kind) {
+  const pill = els.saveState; const txt = els.saveText;
+  pill.dataset.state = kind;
+  txt.textContent = kind === 'saving' ? 'Saving…' : kind === 'saved' ? 'Saved locally' : kind === 'error' ? 'Save failed' : 'Local · private';
+}
+function markChanged({ history: push = false, delay = 80, message = null } = {}) {
+  if (!state) return;
+  if (push) pushHistory();
+  setSaveState('saving');
+  if (message) setStatus(message);
+  scheduleSync(delay);
+  scheduleOverlay();
+  updateChrome();
+}
+function scheduleSync(delay = 90) {
+  pendingSync = true;
+  if (els.saveState && state) setSaveState('saving');
+  if (syncPromise || syncTimer) return;
+  syncTimer = setTimeout(() => { syncTimer = null; runSync(); }, delay);
+}
+async function runSync() {
+  if (!state) return;
+  if (syncPromise) return syncPromise;
+  clearTimeout(syncTimer); syncTimer = null;
+  const active = (async () => {
+    while (pendingSync) {
+      pendingSync = false;
+      const cur = state;
+      if (!cur) break;
+      setSaveState('saving');
+      try {
+        const body = { layers: cur.layers, selected_layer: cur.selected_layer, transform: cur.transform, base_asset: cur.base_asset, name: cur.name };
+        const doc = await api(`/api/projects/${cur.id}`, { method: 'PUT', body });
+        cur.updated_at = doc.updated_at;
+        if (cur === state) {
+          if (!pendingSync) {
+            setSaveState('saved');
+            await Promise.all([loadPreview(), loadHistogram()]);
+            if (Date.now() - lastRecentsRefresh > 9000) refreshRecents(true);
+          }
+        }
+      } catch (e) {
+        pendingSync = false;
+        if (cur === state) {
+          setSaveState('error');
+          toast(`Save failed: ${e.message}`, 'error'); setStatus('Save failed — check the console');
+        }
+        break;
+      }
+    }
+  })();
+  syncPromise = active;
+  try { await active; } finally { if (syncPromise === active) syncPromise = null; }
+}
+async function flushSync() {
+  if (!state) return;
+  if (pendingSync) {
+    clearTimeout(syncTimer); syncTimer = null;
+    await runSync();
+  } else if (syncPromise) {
+    await syncPromise;
+  }
+}
+function setLoading(on, text = 'Rendering preview…') {
+  if (on) {
+    ui.loadingCount++;
+    els.loadingText.textContent = text;
+    clearTimeout(ui.loadingTimer);
+    ui.loadingTimer = setTimeout(() => els.loadingVeil.classList.remove('hidden'), 140);
+  } else {
+    ui.loadingCount = Math.max(0, ui.loadingCount - 1);
+    if (ui.loadingCount === 0) { clearTimeout(ui.loadingTimer); els.loadingVeil.classList.add('hidden'); }
+  }
+}
+async function loadPreview(showSpinner = false) {
+  if (!state) return;
+  const seq = ++ui.previewSeq;
+  if (showSpinner) setLoading(true, 'Rendering preview…');
+  const t0 = performance.now();
+  try {
+    const res = await fetch(`/api/projects/${pid()}/render?max_dim=1400&t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`${res.status}`);
+    const blob = await res.blob();
+    if (seq !== ui.previewSeq) return;
+    const bmp = await createImageBitmap(blob);
+    if (ui.previewBitmap && ui.previewBitmap.close) ui.previewBitmap.close();
+    ui.previewBitmap = bmp;
+    ui.lastRenderMs = Math.round(performance.now() - t0);
+    els.statusRender.textContent = `preview ${bmp.width}×${bmp.height} · ${ui.lastRenderMs} ms`;
+    els.loadingVeil.classList.add('hidden'); clearTimeout(ui.loadingTimer);
+    ui.loadingCount = 0;
+    drawAll();
+  } catch (e) {
+    if (seq === ui.previewSeq) { toast(`Preview could not be rendered: ${e.message}`, 'error'); }
+  } finally {
+    if (seq === ui.previewSeq) {
+      els.loadingVeil.classList.add('hidden'); clearTimeout(ui.loadingTimer);
+      if (showSpinner) { ui.loadingCount = 0; }
+    }
+  }
+}
+let histTimer = null;
+function scheduleHistogram(delay = 140) { clearTimeout(histTimer); histTimer = setTimeout(loadHistogram, delay); }
+async function loadHistogram() {
+  if (!state) return;
+  try {
+    const data = await api(`/api/projects/${pid()}/histogram`);
+    lastHist = data.histogram;
+    drawHistogram(data.histogram);
+  } catch (_) {}
+}
+function drawHistogram(hist) {
+  const c = els.histCanvas; if (!c || !hist) return;
+  const ctx = c.getContext('2d'); const W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+  const max = Math.max(1, ...hist.r, ...hist.g, ...hist.b);
+  // soft luminance fill
+  ctx.beginPath(); hist.l.forEach((v, i) => { const x = i / (hist.l.length - 1) * W; const y = H - (v / Math.max(1, Math.max(...hist.l))) * (H * .55); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fillStyle = 'rgba(130,150,190,.16)'; ctx.fill();
+  const draw = (arr, color) => { ctx.beginPath(); arr.forEach((v, i) => { const x = i / (arr.length - 1) * W; const y = H - Math.pow(v / max, .72) * (H - 12) - 4; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.globalAlpha = .86; ctx.stroke(); ctx.globalAlpha = 1; };
+  draw(hist.r, '#F05D6E'); draw(hist.g, '#2CCB8C'); draw(hist.b, '#3D8BFF');
+  const sum = Math.max(1, hist.r.reduce((a, b) => a + b, 0));
+  const shadows = Math.round(hist.r.slice(0, 8).reduce((a, b) => a + b, 0) / sum * 100);
+  const highs = Math.round(hist.r.slice(-8).reduce((a, b) => a + b, 0) / sum * 100);
+  const clip = ((hist.r[0] + hist.r[hist.r.length - 1] + hist.g[0] + hist.g[hist.g.length - 1] + hist.b[0] + hist.b[hist.b.length - 1]) / (3 * sum) * 100);
+  els.histShadow.textContent = `Shadows ${shadows}%`;
+  els.histClip.textContent = `Clipping ${clip.toFixed(1)}%`;
+  els.histHigh.textContent = `Highlights ${highs}%`;
+}
+async function ensureBefore() {
+  if (!state) return;
+  const key = JSON.stringify(state.transform || {}) + '|' + state.base_asset + '|' + state.updated_at;
+  if (ui.beforeBitmap && ui.beforeKey === key) return;
+  try {
+    const res = await fetch(`/api/projects/${pid()}/original?max_dim=1400&t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`${res.status}`);
+    const bmp = await createImageBitmap(await res.blob());
+    if (ui.beforeBitmap && ui.beforeBitmap.close) ui.beforeBitmap.close();
+    ui.beforeBitmap = bmp; ui.beforeKey = key;
+    scheduleOverlay();
+  } catch (e) { toast(`Original preview unavailable: ${e.message}`, 'error'); }
+}
+
+/* ------------------------------------------------------------------ helpers */
+function selectedLayer() {
+  if (!state) return null;
+  return state.layers.find((l) => l.id === state.selected_layer) || state.layers[0] || null;
+}
+function baseLayer() { return state?.layers.find((l) => l.id === 'base') || state?.layers[0] || null; }
+function isIdentityTransform(tr = state?.transform) {
+  if (!tr) return true;
+  return !tr.crop && ((Number(tr.rotate) || 0) % 360 === 0) && !tr.flip_h && !tr.flip_v;
+}
+function counts() { return { adjustment: 0, sky: 0, image: 0, ref: 0 }; }
+function specFor(key) { return META.adjustments.find((s) => s.key === key); }
+function defaultFor(key) { return key === 'reference_strength' ? 75 : (specFor(key)?.default ?? 0); }
+function fmtVal(spec, v) {
+  if (spec.key === 'exposure') return `${v > 0 ? '+' : ''}${Number(v).toFixed(2)}`;
+  const n = Math.round(Number(v));
+  return (spec.min < 0) ? `${n > 0 ? '+' : ''}${n}` : `${n}`;
+}
+function rangeFill(spec, v) { return clamp((v - spec.min) / (spec.max - spec.min) * 100, 0, 100); }
+function layerTypeLabel(l) {
+  if (l.type === 'sky') return 'Sky replacement';
+  if (l.type === 'image') return 'Image overlay';
+  if (l.reference_asset) return 'Colour reference';
+  return l.id === 'base' ? 'Base grade · starts from original' : 'Adjustment layer';
+}
+function typeIcon(l) { return l.type === 'sky' ? 'cloud' : l.type === 'image' ? 'image' : l.reference_asset ? 'droplet' : 'sliders'; }
+
+/* ------------------------------------------------------------------ chrome & panels */
+function updateChrome() {
+  const has = !!state;
+  els.btnImport.disabled = false;
+  els.btnExport.disabled = !has;
+  els.docName.disabled = !has;
+  els.btnCompare.disabled = !has;
+  els.btnBefore.disabled = !has;
+  els.btnFocus.disabled = !has && !ui.focus;
+  els.btnFocus.setAttribute('aria-pressed', String(ui.focus));
+  els.btnCompare.setAttribute('aria-pressed', String(ui.compare));
+  els.btnFocusRight.innerHTML = `${icon('leaf', 14)}<span>${ui.focus ? 'Leave Calm Focus' : 'Enter Calm Focus'}</span>`;
+  els.btnFocusRight.setAttribute('aria-pressed', String(ui.focus));
+  els.btnMotion.setAttribute('aria-pressed', String(ui.reducedMotion));
+  els.btnMotion.textContent = ui.reducedMotion ? 'Motion reduced' : 'Reduce motion';
+  $$('.rail-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === ui.tab));
+  updateHistoryButtons();
+  if (els.btnDrawer) els.btnDrawer.setAttribute('aria-expanded', String(isDrawerOpen()));
+  if (!has) {
+    els.chipDims.textContent = '—'; els.chipLayer.textContent = '—';
+    els.factOriginal.textContent = '—'; els.factCanvas.textContent = '—'; els.factLayers.textContent = '—';
+    return;
+  }
+  const W = state.canvas.width, H = state.canvas.height;
+  els.chipDims.textContent = `${W} × ${H} px`;
+  const sel = selectedLayer();
+  els.chipLayer.textContent = sel ? `Editing: ${sel.name}` : '—';
+  els.factOriginal.textContent = state.original_name || 'Original';
+  const tr = state.transform || {};
+  const effects = state.layers.filter(l => l.id !== 'base').length;
+  els.factCanvas.textContent = `${W} × ${H}${tr.rotate ? ` · ${tr.rotate}°` : ''}`;
+  els.factLayers.textContent = `${state.layers.length} layer${state.layers.length === 1 ? '' : 's'} · ${effects} effect${effects === 1 ? '' : 's'}`;
+  // tool / hint state
+  $$('.rail-btn').forEach((b) => { if (b.dataset.tab === ui.tab) b.classList.add('active'); else b.classList.remove('active'); });
+  const toolNames = { select: 'Select', brush: ui.maskMode === 'subtract' ? 'Remove mask' : 'Mask brush', retouch: 'Retouch' };
+  els.toolStatus.innerHTML = ui.tool === 'select' ? '' : `<b>${toolNames[ui.tool]}</b>${ui.tool !== 'select' ? ` · ${Math.round(ui.brushSize / 10)} px brush` : ''}`;
+  els.statusTool.innerHTML = ui.tool === 'brush' ? `<span class="swatch" style="background:${ui.maskMode === 'subtract' ? 'var(--danger)' : 'var(--aqua)'}"></span>${toolNames[ui.tool]}${ui.maskMode === 'subtract' ? ' (removes)' : ' (adds)'} · ${ui.showMask ? 'overlay on' : 'overlay off'}` : ui.tool === 'retouch' ? `<span class="swatch" style="background:var(--danger)"></span>Retouch brush · paint to heal a copy` : '';
+  els.stage.classList.toggle('tool-brush', ui.tool === 'brush');
+  els.stage.classList.toggle('tool-retouch', ui.tool === 'retouch');
+  els.stage.classList.toggle('tool-pan', ui.zoom > 1.02 && ui.tool === 'select');
+  updateStageHint();
+  updateZoomLabel();
+}
+function updateStageHint() {
+  if (!state) return;
+  const narrow = window.innerWidth <= 760;
+  let txt;
+  if (!isIdentityTransform()) txt = narrow ? 'Frame changed · reset the frame to paint masks or retouch.' : 'Frame changed — rotate/flip/crop are active. Reset frame to paint masks or retouch.';
+  else if (ui.tool === 'brush') txt = narrow ? 'Mask brush · drag over the photo to paint · each stroke can be undone' : `Mask brush · drag over the photo to ${ui.maskMode === 'subtract' ? 'hide (subtract)' : 'add'} mask · [ and ] resize · hold Space to pan`;
+  else if (ui.tool === 'retouch') txt = narrow ? 'Retouch brush · paint over a small distraction to heal a copy' : 'Retouch brush · paint over a distraction to heal it · edits use a new copy, original stays safe';
+  else if (ui.compare) txt = 'Before / after split · drag the centre handle';
+  else if (ui.detections.length) txt = narrow ? 'Objects detected · tap a box to turn it into a mask' : 'Objects detected · click a box or a chip to turn it into a precise mask';
+  else txt = narrow ? 'Tap a tool on the left · drag to pan when zoomed' : 'Space + drag to pan · scroll to zoom · \\ shows original · / before-after split';
+  els.stageHint.textContent = txt;
+  els.stageHint.classList.remove('hidden');
+}
+function updateZoomLabel() { els.zoomLabel.textContent = `${Math.round(ui.zoom * 100)}%`; }
+
+function renderAll() {
+  updateChrome();
+  renderLeftPanel();
+  updateChrome();
+  scheduleOverlay();
+}
+function wireStaticIcons() {
+  const set = (id, name, label = '', size = 16) => { const el = document.getElementById(id); if (!el) return; el.innerHTML = `${icon(name, size)}${label ? `<span class="btn-lb">${label}</span>` : ''}`; };
+  set('btn-import', 'folder', 'Open'); set('btn-recent', 'clock', 'Recent');
+  set('btn-undo', 'undo'); set('btn-redo', 'redo'); set('btn-before', 'eye', 'Original'); set('btn-compare', 'split', 'Split');
+  set('btn-focus', 'leaf', 'Focus'); set('btn-theme', 'palette', 'Themes'); set('btn-help', 'help'); set('btn-export', 'download', 'Export');
+  set('btn-drawer', 'sliders', 'Tools'); set('btn-drawer-close', 'x');
+  set('btn-focus-right', 'leaf'); set('btn-motion', 'leaf');
+  $('#zoom-out').innerHTML = icon('zoomOut', 15); $('#zoom-in').innerHTML = icon('zoomIn', 15); $('#zoom-fit').innerHTML = icon('fit', 15);
+  const railIcons = { adjust: 'sliders', layers: 'layers', masks: 'mask', presets: 'sparkle', sky: 'cloud', reference: 'droplet' };
+  $$('.rail-btn').forEach((b) => { const ic = $('.rail-ic', b); if (ic) ic.innerHTML = icon(railIcons[b.dataset.tab], 21); });
+  if (els.emptyDropIc) els.emptyDropIc.innerHTML = icon('upload', 28);
+}
+function isDrawerOpen() { return window.innerWidth > 760 || ui.drawerOpen; }
+function setDrawer(open) {
+  ui.drawerOpen = !!open;
+  const app = document.getElementById('app');
+  if (app) app.classList.toggle('drawer-open', ui.drawerOpen);
+  if (els.btnDrawer) els.btnDrawer.setAttribute('aria-expanded', String(isDrawerOpen()));
+}
+function openDrawer() { setDrawer(true); }
+function closeDrawer() { if (window.innerWidth <= 760) { ui.drawerOpen = false; const app = document.getElementById('app'); if (app) app.classList.remove('drawer-open'); if (els.btnDrawer) els.btnDrawer.setAttribute('aria-expanded', 'false'); } }
+
+/* ------------------------------------------------------------------ LEFT PANEL builders */
+function panelHead(kicker, title, sub, layerChip = true) {
+  const sel = layerChip && state ? selectedLayer() : null;
+  return `<div class="panel-head"><p class="panel-kicker">${esc(kicker)}</p><h2 class="panel-title">${esc(title)}</h2>${sub ? `<p class="panel-sub">${sub}</p>` : ''}${sel ? `<div class="layer-chip">${icon(typeIcon(sel), 14)}<span>${esc(sel.name)}</span></div>` : ''}</div>`;
+}
+function sliderRow(key, value, { prop = false, specOverride = null } = {}) {
+  const spec = specOverride || specFor(key) || { key, label: key.replace(/_/g, ' '), min: 0, max: 100, step: 1, default: 0 };
+  const v = Number(value ?? spec.default);
+  const modified = Math.abs(v - spec.default) > 1e-9;
+  const fill = rangeFill(spec, v);
+  let outText = fmtVal(spec, v);
+  if (spec.key === 'reference_strength' || spec.key === 'sky_strength') outText = `${Math.round(v)}%`;
+  else if (spec.key === 'sky_feather') outText = v.toFixed(1);
+  return `<div class="slider-row ${modified ? 'modified' : ''}" data-row="${spec.key}">
+    <div class="sr-head"><label data-reset-adj="${spec.key}" title="Double-click to reset">${esc(spec.label)}</label><output data-out="${spec.key}">${outText}</output></div>
+    <input type="range" ${prop ? `data-prop="${spec.key}"` : `data-adj="${spec.key}"`} min="${spec.min}" max="${spec.max}" step="${spec.step}" value="${v}" style="--fill:${fill}%" aria-label="${esc(spec.label)}">
+  </div>`;
+}
+function renderAdjustPanel() {
+  const sel = selectedLayer(); if (!sel) return '';
+  let html = panelHead('Light · colour · detail', 'Adjust', 'Fine, reversible changes to the selected layer.');
+  if (sel.type !== 'adjustment') {
+    html += `<div class="notice"><span>${icon('info', 16)}</span><div><b>${esc(sel.name)}</b> is a ${sel.type === 'sky' ? 'sky replacement' : 'image overlay'} layer. Its strength is in Layers, or pick the Base Grade / an adjustment layer to edit light and colour.</div></div>`;
+    html += `<div class="section"><div class="btn-row"><button class="btn soft" data-action="select-base">${icon('sliders', 15)} Edit Base Grade</button><button class="btn ghost" data-action="go-layers">${icon('layers', 15)} Layer settings</button></div></div>`;
+    return html;
+  }
+  if (sel.reference_asset) {
+    const asset = sel.reference_asset.replace(/^asset:/, '');
+    const v = Number(sel.adjustments?.reference_strength ?? 75);
+    html += `<div class="section card-soft"><div class="section-title"><span>Colour reference match</span><span class="tag blue">CIELAB</span></div>
+      <div class="ref-box"><img src="/api/projects/${pid()}/assets/${encodeURIComponent(asset)}?t=${Date.now()}" alt="Reference"><div class="grow" style="font-size:12px;color:var(--muted)">Palette, contrast and light are gently matched to this reference; textures and composition stay untouched.</div></div>
+      ${sliderRow('reference_strength', v, { specOverride: { key: 'reference_strength', label: 'Match strength', min: 0, max: 100, step: 1, default: 75 } })}
+      <div class="btn-row" style="margin-top:8px"><button class="btn ghost sm" data-action="select-base">${icon('sliders', 14)} Back to base grade</button><button class="btn quiet sm danger" data-action="delete-layer" data-layer="${sel.id}">${icon('trash', 14)} Remove tone reference</button></div>
+      <div class="notice" style="margin-top:9px"><span>${icon('info', 15)}</span><div>Use Layers to add a mask and apply this match to just part of the photo.</div></div></div>`;
+    return html;
+  }
+  html += `<div class="section"><div class="btn-row">
+      <button class="btn soft" data-action="auto-tone">${icon('sparkle', 15)} Auto tone</button>
+      <button class="btn ghost" data-action="auto-wb">${icon('droplet', 15)} Auto white balance</button>
+      <button class="btn quiet" data-action="reset-adj">${icon('restore', 15)} Reset</button>
+    </div><div class="notice section-extra" style="margin-top:9px"><span>${icon('shield', 15)}</span><div>Auto tools analyse this photo on your device and only set the sliders — nothing is baked in. Nudge anything afterwards.</div></div></div>`;
+  const specCurve = { key: 'tone_curve', label: 'Tone curve' };
+  html += `<div class="section"><div class="section-title"><span>Tone curve</span><small>slow, smooth response</small></div><select data-adj="tone_curve" aria-label="Tone curve">${META.tones.map(t => `<option value="${t.id}" ${sel.adjustments.tone_curve === t.id ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}</select></div>`;
+  // slider groups
+  const groups = ['Light', 'Color', 'Detail', 'Finish'];
+  const labels = { Light: 'Light', Color: 'Colour', Detail: 'Detail', Finish: 'Finish' };
+  for (const g of groups) {
+    const specs = META.adjustments.filter(s => s.group === g);
+    html += `<details class="slider-group" open><summary><span>${labels[g]}</span><span class="chev">${icon('chevron', 15)}</span></summary>${specs.map(s => sliderRow(s.key, sel.adjustments?.[s.key] ?? s.default)).join('')}</details>`;
+  }
+  // transform
+  const tr = state.transform || {};
+  const cropLabel = tr.crop ? 'Custom crop' : 'No crop';
+  const curAspect = currentAspect();
+  const rot90 = Number(tr.rotate) % 180 !== 0;
+  const cropPresets = [['', 'None'], ['1', '1:1'], ['1.25', '4:5'], ['0.8', '5:4'], ['1.7778', '16:9'], ['1.5', '3:2']];
+  html += `<div class="section"><div class="section-title"><span>Frame</span><small>${esc(cropLabel)}</small></div>
+    <div class="card-soft"><div class="btn-row">
+      <button class="btn ghost sm" data-action="rotate">${icon('rotate', 14)} Rotate 90°</button>
+      <button class="btn ghost sm" data-action="flip-h">${icon('flipH', 14)} Flip H</button>
+      <button class="btn ghost sm" data-action="flip-v">${icon('flipV', 14)} Flip V</button>
+    </div>
+    <div class="section-title" style="margin-top:11px"><span>Crop preset</span><small>non-destructive</small></div>
+    <div class="btn-row">
+      ${cropPresets.map(([a, lb]) => {
+        // Crop happens before rotation: pick the pre-rotation aspect that yields the chosen final framing.
+        const hw = state.canvas.height / state.canvas.width;
+        const want = a === '' ? 0 : (rot90 ? hw / Number(a) : hw * Number(a));
+        const active = (a === '' && !tr.crop) || (a !== '' && tr.crop && Math.abs(curAspect - Number(a)) < .02);
+        return `<button class="btn sm ${active ? 'active' : 'ghost'}" data-action="crop" data-aspect="${a}" data-crop-aspect="${want}">${lb}</button>`;
+      }).join('')}
+    </div>
+    ${tr.rotate || tr.flip_h || tr.flip_v || tr.crop ? `<div class="row" style="margin-top:8px">${tr.rotate ? `<span class="tag">Rotate ${tr.rotate}°</span>` : ''}${tr.flip_h ? '<span class="tag">Flip H</span>' : ''}${tr.flip_v ? '<span class="tag">Flip V</span>' : ''}${tr.crop ? '<span class="tag">Cropped</span>' : ''}<button class="btn quiet sm" data-action="reset-transform">Reset frame</button></div>` : ''}
+    </div>
+    <div class="notice"><span>${icon('info', 15)}</span><div>Crop and rotate apply at export and preview. Reset frame to paint masks or use object boxes.</div></div></div>`;
+  return html;
+}
+function currentAspect() {
+  if (!state) return 1;
+  const W = state.canvas.width, H = state.canvas.height; const tr = state.transform || {};
+  const rot90 = Number(tr.rotate || 0) % 180 !== 0;
+  let a = rot90 ? H / W : W / H;
+  if (tr.crop) a *= rot90 ? tr.crop[3] / tr.crop[2] : tr.crop[2] / tr.crop[3];
+  return a;
+}
+
+function renderLayersPanel() {
+  const sel = selectedLayer();
+  const cnt = { adj: state.layers.filter(l => l.type === 'adjustment' && !l.reference_asset).length, sky: state.layers.filter(l => l.type === 'sky').length, img: state.layers.filter(l => l.type === 'image').length, ref: state.layers.filter(l => l.reference_asset).length };
+  let html = panelHead('Stack · blend · protect', 'Layers', 'A quiet stack of reversible edits. The original photo sits underneath, untouched.');
+  html += `<div class="section"><div class="btn-row">
+      <button class="btn soft sm" data-action="add-adjustment">${icon('plus', 14)} Adjustment</button>
+      <button class="btn ghost sm" data-action="add-overlay">${icon('image', 14)} Overlay</button>
+      <button class="btn ghost sm" data-action="add-reference">${icon('droplet', 14)} Tone ref</button>
+      <button class="btn ghost sm" data-action="add-sky-tab">${icon('cloud', 14)} Sky</button>
+    </div></div>`;
+  html += `<div class="section"><div class="section-title"><span>Stack</span><small>top → bottom</small></div><div class="layer-list" id="layer-list">`;
+  const rev = [...state.layers].reverse();
+  for (const l of rev) {
+    const selected = sel && l.id === sel.id;
+    const tags = [];
+    if (l.type === 'sky') tags.push('Sky');
+    if (l.type === 'image') tags.push('Overlay');
+    if (l.reference_asset) tags.push('Reference');
+    if (l.mask) tags.push('Mask');
+    html += `<div class="layer-row ${selected ? 'selected' : ''}" data-layer-row="${esc(l.id)}">
+      <button class="eye ${l.visible ? '' : 'off'}" data-action="toggle-visible" data-layer="${esc(l.id)}" title="${l.visible ? 'Hide layer' : 'Show layer'}">${icon(l.visible ? 'eye' : 'eyeOff', 16)}</button>
+      <span class="layer-type-ic">${icon(typeIcon(l), 15)}</span>
+      <button class="layer-main" data-action="select-layer" data-layer="${esc(l.id)}"><b>${esc(l.name)}</b><small>${esc(layerTypeLabel(l))}${tags.length ? ' · ' + tags.join(' · ') : ''}${Math.round((l.opacity ?? 1) * 100) !== 100 ? ` · ${Math.round(l.opacity * 100)}%` : ''}</small></button>
+      ${l.id !== 'base' ? `<button class="mini-act" data-action="duplicate-layer" data-layer="${esc(l.id)}" title="Duplicate layer">${icon('copy', 14)}</button>` : ''}
+    </div>`;
+  }
+  html += `</div><div class="base-row"><span class="layer-type-ic">${icon('image', 15)}</span><div class="bt"><b>Original photo</b><small>${state.retouched ? 'Healed copy active · source.png preserved' : 'Protected source · never overwritten'}</small></div><span class="tag">${icon('shield', 12)} safe</span></div></div>`;
+  if (sel) {
+    html += `<div class="section"><div class="section-title"><span>Selected layer</span><small>${esc(layerTypeLabel(sel))}</small></div><div class="card-soft layer-props">
+      <div class="field"><span>Layer name</span><input class="text-input" id="layer-name-input" type="text" maxlength="80" value="${esc(sel.name)}" ${sel.id === 'base' ? '' : ''}></div>
+      <div class="slider-row" data-row="opacity"><div class="sr-head"><label>Opacity</label><output data-out="opacity">${Math.round((sel.opacity ?? 1) * 100)}%</output></div><input type="range" data-prop="opacity" min="0" max="100" step="1" value="${Math.round((sel.opacity ?? 1) * 100)}" style="--fill:${Math.round((sel.opacity ?? 1) * 100)}%" aria-label="Layer opacity"></div>
+      <div class="field inline"><span>Blend mode</span><select data-prop="blend_mode" style="width:auto;min-width:132px">${META.blend_modes.map(m => `<option value="${m}" ${((sel.blend_mode || 'normal') === m) ? 'selected' : ''}>${m.replace('_', ' ')}</option>`).join('')}</select></div>
+      ${sel.type === 'sky' ? `${sliderRow('sky_strength', sel.sky_strength ?? 100, { prop: true, specOverride: { key: 'sky_strength', label: 'Sky strength', min: 0, max: 100, step: 1, default: 100 } })}${sliderRow('sky_feather', sel.sky_feather ?? 1.2, { prop: true, specOverride: { key: 'sky_feather', label: 'Mask feather', min: 0, max: 12, step: 0.1, default: 1.2 } })}<label class="field inline" style="margin-top:5px"><span>Flip sky horizontally</span><input type="checkbox" data-prop-check="sky_flip" ${sel.sky_flip ? 'checked' : ''}></label>` : ''}
+      ${sel.reference_asset ? sliderRow('reference_strength', sel.adjustments?.reference_strength ?? 75, { specOverride: { key: 'reference_strength', label: 'Reference strength', min: 0, max: 100, step: 1, default: 75 } }) : ''}
+      ${sel.mask ? `<div class="notice" style="align-items:center"><span>${icon('mask', 15)}</span><div class="grow">Mask attached · <b>${sel.id === 'base' ? 'localised grade' : 'localised effect'}</b></div><button class="btn quiet sm" data-action="remove-mask" title="Remove mask from this layer">${icon('x', 14)}</button></div><button class="btn ghost sm wide" data-action="edit-mask" style="margin-top:7px">${icon('brush', 14)} Adjust / paint this mask</button>` : `<div class="notice"><span>${icon('mask', 15)}</span><div>No mask — this layer applies to the whole photo. Add a local mask from the Masks tab.</div></div>`}
+      <div class="btn-row" style="margin-top:10px">
+        ${sel.id !== 'base' ? `<button class="btn ghost sm" data-action="move-up">${icon('up', 14)} Up</button><button class="btn ghost sm" data-action="move-down">${icon('down', 14)} Down</button><button class="btn ghost sm" data-action="duplicate-layer">${icon('copy', 14)} Copy</button><button class="btn quiet sm danger" data-action="delete-layer">${icon('trash', 14)} Delete</button>` : `<button class="btn ghost sm" data-action="duplicate-layer">${icon('copy', 14)} Duplicate as new grade</button>`}
+      </div>
+    </div></div>`;
+  }
+  return html;
+}
+
+function renderMasksPanel() {
+  const sel = selectedLayer();
+  const identity = isIdentityTransform();
+  const toolLabel = ui.tool === 'brush' ? 'Mask brush' : ui.tool === 'retouch' ? 'Retouch brush' : 'Select';
+  let html = panelHead('Selection · local edits · healing', 'Masks', 'Select with care, refine by hand. Masks are stored separately and can be removed any time.');
+  if (sel.type === 'sky' && !sel.mask) html += `<div class="notice warn"><span>${icon('info', 15)}</span><div>This sky layer has no mask yet — add a Sky mask to keep it behind the subject.</div></div>`;
+  html += `<div class="section"><div class="section-title"><span>Auto selection</span><small>real detection</small></div><div class="mask-grid">
+      <button class="mask-btn" data-action="auto-mask" data-kind="subject"><span class="mi">${icon('user', 15)}</span><span>Subject<small>person / main object</small></span></button>
+      <button class="mask-btn" data-action="auto-mask" data-kind="sky"><span class="mi">${icon('cloud', 15)}</span><span>Sky<small>blue + clouds, top-connected</small></span></button>
+      <button class="mask-btn" data-action="auto-mask" data-kind="background"><span class="mi">${icon('image', 15)}</span><span>Background<small>inverse of subject</small></span></button>
+      <button class="mask-btn" data-action="auto-mask" data-kind="skin"><span class="mi">${icon('droplet', 15)}</span><span>Skin<small>warm tones, refined</small></span></button>
+      <button class="mask-btn" data-action="auto-mask" data-kind="faces"><span class="mi">${icon('focus', 15)}</span><span>Faces<small>Haar face detector</small></span></button>
+      <button class="mask-btn" data-action="detect-objects"><span class="mi">${icon('target', 15)}</span><span>Objects<small>YOLOv8n · pick a box</small></span></button>
+    </div>
+    <div class="row" style="margin-top:8px"><span class="grow" style="font-size:11px;color:var(--muted)">Edges are refined and feathered, then applied to <b>${esc(sel.name)}</b>.</span><button class="btn quiet sm" data-action="toggle-mask" aria-pressed="${ui.showMask}">${icon(ui.showMask ? 'eye' : 'eyeOff', 14)} ${ui.showMask ? 'Overlay on' : 'Overlay off'}</button></div>
+    <div class="slider-row" data-row="autoFeather"><div class="sr-head"><label>Mask feather</label><output data-out="maskFeather">${ui.maskFeather} px</output></div><input type="range" data-ui="maskFeather" min="0" max="20" step="0.5" value="${ui.maskFeather}" style="--fill:${ui.maskFeather / 20 * 100}%" aria-label="Mask feather"></div>
+    </div>`;
+
+  if (ui.detections.length) {
+    html += `<div class="section"><div class="section-title"><span>Detected objects</span><small>${ui.detections.length} found · click to mask</small></div><div class="chips">
+      ${ui.detections.slice(0, 12).map((d, i) => `<button class="chip-pick" data-action="pick-object" data-index="${i}" title="GrabCut mask inside this box">${esc(d.label)} <em>${Math.round(d.confidence * 100)}%</em></button>`).join('')}
+      <button class="chip-pick" data-action="clear-detections" title="Dismiss object boxes">${icon('x', 12)} clear</button></div>
+      <div class="notice"><span>${icon('target', 15)}</span><div>Boxes are drawn on the photo. Click a box directly on the canvas, or pick a chip — GrabCut turns it into a detailed mask.</div></div></div>`;
+  }
+
+  html += `<div class="section"><div class="section-title"><span>Hand tools</span><small>${toolLabel}</small></div><div class="card-soft">
+    <div class="segmented" style="width:100%;display:flex">
+      <button type="button" style="flex:1;justify-content:center" class="${ui.tool === 'select' ? 'active' : ''}" data-action="tool" data-tool="select">${icon('hand', 14)} Select</button>
+      <button type="button" style="flex:1;justify-content:center" class="${ui.tool === 'brush' ? 'active' : ''}" data-action="tool" data-tool="brush">${icon('brush', 14)} Mask</button>
+      <button type="button" style="flex:1;justify-content:center" class="${ui.tool === 'retouch' ? 'active' : ''}" data-action="tool" data-tool="retouch">${icon('retouch', 14)} Heal</button>
+    </div>
+    ${!identity ? `<div class="notice warn" style="margin-top:9px"><span>${icon('info', 15)}</span><div>Reset the frame in Adjust first — brush tools paint on the original canvas coordinates.</div></div>` : ''}
+    ${ui.tool === 'brush' ? `<div class="section-title" style="margin-top:12px"><span>Brush mode</span><small>${ui.maskMode === 'add' ? 'reveals the layer effect' : 'hides the layer effect'}</small></div>
+      <div class="segmented" style="display:flex"><button type="button" style="flex:1;justify-content:center" class="${ui.maskMode === 'add' ? 'active' : ''}" data-action="mask-mode" data-mode="add"><span class="brush-dot" style="box-shadow:none;margin:0"></span> Add</button><button type="button" style="flex:1;justify-content:center" class="${ui.maskMode === 'subtract' ? 'active' : ''}" data-action="mask-mode" data-mode="subtract"><span class="brush-dot sub" style="box-shadow:none;margin:0"></span> Subtract</button></div>
+      <div class="slider-row" data-row="brushSize"><div class="sr-head"><label>Brush size</label><output data-out="brushSize">${Math.round(ui.brushSize / 10)} px</output></div><input type="range" data-ui="brushSize" min="8" max="220" step="2" value="${ui.brushSize}" style="--fill:${(ui.brushSize - 8) / 212 * 100}%" aria-label="Brush size"></div>
+      <div class="slider-row" data-row="brushHardness"><div class="sr-head"><label>Brush hardness</label><output data-out="brushHardness">${ui.brushHardness}%</output></div><input type="range" data-ui="brushHardness" min="0" max="100" step="1" value="${ui.brushHardness}" style="--fill:${ui.brushHardness}%" aria-label="Brush hardness"></div>
+      <div class="btn-row"><button class="btn ghost sm" data-action="remove-mask" ${sel.mask ? '' : 'disabled'}>${icon('x', 14)} Remove mask</button><button class="btn quiet sm" data-action="tool" data-tool="select">Done</button></div>
+      <div class="notice"><span>${icon('brush', 15)}</span><div>Paint over the photo with the blue circle. Hold Space to pan while zoomed. Each stroke is saved as a new mask step — undo brings back the previous shape.</div></div>`
+      : ui.tool === 'retouch' ? `<div class="notice" style="margin-top:10px"><span>${icon('retouch', 15)}</span><div>Paint over small distractions such as wires, blemishes or specs. The app heals a new copy and keeps your original untouched; undo restores it.</div></div>
+      <div class="slider-row" data-row="brushSize"><div class="sr-head"><label>Retouch brush size</label><output data-out="brushSize">${Math.round(ui.brushSize / 10)} px</output></div><input type="range" data-ui="brushSize" min="8" max="220" step="2" value="${ui.brushSize}" style="--fill:${(ui.brushSize - 8) / 212 * 100}%" aria-label="Retouch brush size"></div>
+      <div class="btn-row"><button class="btn quiet sm" data-action="tool" data-tool="select">Done</button></div>`
+      : `<div class="notice" style="margin-top:10px"><span>${icon('hand', 15)}</span><div>Select mode: drag to pan when zoomed, click detected boxes to mask objects. Choose <b>Mask</b> to paint a mask, or <b>Heal</b> to retouch.</div></div>`}
+    </div></div>`;
+  html += `<div class="section"><div class="section-title"><span>Current mask</span><small>${sel.mask ? 'attached' : 'none yet'}</small></div><div class="card-soft"><div class="row between">
+      <div class="row"><span class="tag ${sel.mask ? 'blue' : ''}">${icon('mask', 13)} ${sel.mask ? esc(sel.mask.split('_')[0]) + ' mask' : 'No mask'}</span><span style="font-size:11.5px;color:var(--muted)">on ${esc(sel.name)}</span></div>
+      ${sel.mask ? `<button class="btn quiet sm danger" data-action="remove-mask">${icon('trash', 14)} Remove</button>` : ''}
+    </div>${sel.mask ? `<img alt="Mask preview" src="/api/projects/${pid()}/masks/${esc(sel.mask)}?t=${Date.now()}" style="margin-top:9px;width:100%;max-height:120px;object-fit:contain;background:var(--surface-2);border:1px solid var(--line);border-radius:9px;display:block">` : ''}</div></div>`;
+  return html;
+}
+
+function renderPresetsPanel() {
+  const target = presetTarget();
+  let html = panelHead('Starting points', 'Looks', 'A calm starting point — never a locked filter. Every look only sets sliders you can fine-tune.');
+  html += `<div class="notice"><span>${icon('sparkle', 15)}</span><div>Looks apply to <b>${esc(target?.name || 'Base Grade')}</b>${target?.id !== 'base' ? ' — the selected adjustment layer.' : '.'} Your previous slider values are kept in history so you can undo.</div></div>`;
+  html += `<div class="section" style="margin-top:12px"><div class="preset-grid">${META.presets.map(p => {
+    const isActive = isPresetActive(target, p);
+    return `<button class="preset-card ${isActive ? 'active' : ''}" data-action="apply-preset" data-preset="${p.id}"><div class="preset-swatch">${p.swatch.map(c => `<i style="background:${c}"></i>`).join('')}</div><b>${esc(p.name)}</b><small>${esc(p.note)}</small></button>`;
+  }).join('')}</div></div>`;
+  return html;
+}
+function presetTarget() {
+  const sel = selectedLayer();
+  if (sel && sel.type === 'adjustment' && !sel.reference_asset) return sel;
+  return baseLayer();
+}
+function isPresetActive(layer, preset) {
+  if (!layer) return false;
+  const adj = layer.adjustments || {};
+  const keys = Object.keys(preset.values);
+  if (!keys.length) return META.adjustments.every(s => Math.abs(Number(adj[s.key] ?? 0) - s.default) < 1e-6) && (adj.tone_curve || 'linear') === 'linear' && !keys.length;
+  return keys.every(k => k === 'tone_curve' ? (adj[k] || 'linear') === preset.values[k] : Math.abs(Number(adj[k] ?? 0) - Number(preset.values[k])) < 0.6) && META.adjustments.filter(s => !(s.key in preset.values)).every(s => Math.abs(Number(adj[s.key] ?? 0) - s.default) < 0.6);
+}
+
+function renderSkyPanel() {
+  const skyLayers = state.layers.filter(l => l.type === 'sky');
+  let html = panelHead('Atmosphere · clouds · light', 'Sky', 'Swap a flat sky for clean daylight. A precise sky mask is created automatically and kept editable.');
+  html += `<div class="section"><div class="card-soft">
+    <div class="slider-row" data-row="skyStrength"><div class="sr-head"><label>Sky strength</label><output data-out="skyStrength">${Math.round(ui.skyStrength)}%</output></div><input type="range" data-ui="skyStrength" min="0" max="100" step="1" value="${ui.skyStrength}" style="--fill:${ui.skyStrength}%" aria-label="Sky strength"></div>
+    <div class="slider-row" data-row="skyFeather"><div class="sr-head"><label>Edge blend feather</label><output data-out="skyFeather">${Number(ui.skyFeather).toFixed(1)}</output></div><input type="range" data-ui="skyFeather" min="0" max="8" step="0.1" value="${ui.skyFeather}" style="--fill:${ui.skyFeather / 8 * 100}%" aria-label="Sky feather"></div>
+    <label class="field inline" style="margin-top:2px"><span>Mirror sky horizontally</span><input type="checkbox" data-ui-check="skyFlip" ${ui.skyFlip ? 'checked' : ''}></label>
+    </div><div class="notice"><span>${icon('shield', 15)}</span><div>These settings apply to the next sky you choose. To adjust an existing sky layer, select it in Layers.</div></div></div>`;
+  html += `<div class="section"><div class="section-title"><span>Built-in skies</span><small>synthetic plates · upload your own for real skies</small></div><div class="sky-grid">
+    ${META.skies.map(s => `<button class="sky-card" data-action="apply-sky" data-sky="${esc(s.id)}" title="Use ${esc(s.name)}"><img src="${s.url}" alt="${esc(s.name)}" loading="lazy"><b>${esc(s.name)}</b></button>`).join('')}
+    <button class="sky-card wide" data-action="upload-sky" type="button"><img src="${META.skies[0]?.url || ''}" alt="" style="filter:grayscale(.9)"><span><b style="padding:0;font-size:12px">${icon('upload', 13)} Upload a sky photo</b><span>Your own blue-sky shot gives the most realistic clouds and light. Stored locally.</span></span></button>
+  </div></div>`;
+  if (skyLayers.length) {
+    html += `<div class="section"><div class="section-title"><span>Sky layers</span><small>click to select</small></div><div class="chips">${skyLayers.map(l => `<button class="chip-pick" data-action="select-layer" data-layer="${esc(l.id)}">${icon('cloud', 13)} ${esc(l.name)}</button>`).join('')}</div></div>`;
+  }
+  html += `<div class="section section-extra"><div class="notice"><span>${icon('info', 15)}</span><div>Sky replacement only changes pixels inside its mask. Foreground edges, glass, and reflections stay as photographed. Remove the mask in Layers to limit or extend where the new sky applies.</div></div></div>`;
+  return html;
+}
+
+function renderReferencePanel() {
+  const refs = state.layers.filter(l => l.reference_asset);
+  const sel = selectedLayer();
+  let html = panelHead('Palette · contrast · mood', 'Tone reference', 'Match the colour grade and light of a photo you love — textures, faces and composition are untouched.');
+  html += `<div class="section"><div class="card-soft"><div class="section-title"><span>Reference grading</span><span class="tag blue">CIELAB statistics</span></div><p style="margin:0 0 10px;font-size:12px;color:var(--muted);line-height:1.5">Upload a reference image. RasterGator reads its light, contrast and colour palette, then maps your photo toward it. Use the strength slider to stay subtle.</p><button class="btn primary wide" data-action="upload-reference">${icon('upload', 15)} Choose reference photo</button><div class="notice"><span>${icon('info', 15)}</span><div>The match is a new adjustment layer — blend it, mask it, lower strength, or undo it. Nothing is baked into the original.</div></div></div></div>`;
+  if (refs.length) {
+    html += `<div class="section"><div class="section-title"><span>Saved references</span><small>${refs.length} layer${refs.length > 1 ? 's' : ''}</small></div><div class="layer-list">${refs.map(l => {
+      const a = l.reference_asset.replace(/^asset:/, '');
+      return `<div class="layer-row ${sel?.id === l.id ? 'selected' : ''}" data-layer-row="${esc(l.id)}"><img src="/api/projects/${pid()}/assets/${encodeURIComponent(a)}?t=${Date.now()}" alt="" style="width:42px;height:34px;object-fit:cover;border-radius:7px;border:1px solid var(--line);flex:none"><button class="layer-main" data-action="select-layer" data-layer="${esc(l.id)}"><b>${esc(l.name)}</b><small>strength ${Math.round(l.adjustments?.reference_strength ?? 75)}% · ${l.mask ? 'masked' : 'whole photo'}</small></button><button class="mini-act" data-action="delete-layer" data-layer="${esc(l.id)}" title="Remove reference layer">${icon('trash', 14)}</button></div>`;
+    }).join('')}</div></div>`;
+  }
+  return html;
+}
+
+function renderLeftPanel() {
+  if (!state || !els.leftPanel) {
+    if (els.leftPanel) els.leftPanel.innerHTML = `<div class="panel-head"><p class="panel-kicker">RasterGator</p><h2 class="panel-title">Welcome</h2><p class="panel-sub">Open a photo to begin. Edits are layered, local and reversible.</p></div><div class="notice"><span>${icon('leaf', 16)}</span><div>No photo open yet. Use <b>Open a photo</b> or try the demo valley to explore every tool.</div></div>`;
+    return;
+  }
+  const keepScroll = ui.keepPanelScroll; ui.keepPanelScroll = null;
+  let html = '';
+  if (ui.tab === 'adjust') html = renderAdjustPanel();
+  else if (ui.tab === 'layers') html = renderLayersPanel();
+  else if (ui.tab === 'masks') html = renderMasksPanel();
+  else if (ui.tab === 'presets') html = renderPresetsPanel();
+  else if (ui.tab === 'sky') html = renderSkyPanel();
+  else if (ui.tab === 'reference') html = renderReferencePanel();
+  els.leftPanel.innerHTML = html;
+  if (keepScroll != null) els.leftPanel.scrollTop = keepScroll;
+}
+
+/* ------------------------------------------------------------------ panel interaction */
+function onPanelClick(ev) {
+  const tr = ev.target.closest('[data-action]');
+  if (tr && els.leftPanel.contains(tr)) {
+    if (tr.disabled || tr.classList.contains('busy')) return;
+    handleAction(tr.dataset.action, tr, ev);
+    return;
+  }
+  const row = ev.target.closest('[data-layer-row]');
+  if (row && !ev.target.closest('[data-action]')) {
+    const id = row.dataset.layerRow;
+    if (state && id && state.selected_layer !== id) selectLayer(id);
+  }
+}
+async function handleAction(action, el, ev) {
+  if (!state && action !== 'upload-reference') return;
+  const sel = selectedLayer();
+  switch (action) {
+    case 'select-layer': selectLayer(el.dataset.layer); break;
+    case 'select-base': selectLayer('base'); ui.tab = 'adjust'; renderAll(); break;
+    case 'go-layers': ui.tab = 'layers'; renderAll(); break;
+    case 'toggle-visible': {
+      const layer = state.layers.find(l => l.id === el.dataset.layer); if (!layer) break;
+      pushHistory(); layer.visible = !layer.visible; markChanged({ message: `${layer.name} ${layer.visible ? 'shown' : 'hidden'}` }); renderLeftPanel();
+      break;
+    }
+    case 'rotate': pushHistory(); state.transform.rotate = ((Number(state.transform.rotate) || 0) + 90) % 360; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ message: 'Rotated 90° (non-destructive)' }); renderAll(); break;
+    case 'flip-h': pushHistory(); state.transform.flip_h = !state.transform.flip_h; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ message: 'Flipped horizontally' }); renderAll(); break;
+    case 'flip-v': pushHistory(); state.transform.flip_v = !state.transform.flip_v; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ message: 'Flipped vertically' }); renderAll(); break;
+    case 'reset-transform': pushHistory(); state.transform = { rotate: 0, flip_h: false, flip_v: false, crop: null }; invalidateViewCaches(true); markChanged({ message: 'Frame reset' }); renderAll(); break;
+    case 'crop': {
+      const a = el.dataset.aspect; pushHistory();
+      if (!a) state.transform.crop = null;
+      else {
+        // data-crop-aspect is the desired aspect before rotation (inverted for 90°/270° frames).
+        const target = Number(el.dataset.cropAspect) || Number(a);
+        let cw = 1, ch = 1;
+        if (target >= 1) { cw = 1; ch = 1 / target; } else { cw = target; ch = 1; }
+        state.transform.crop = [Number(((1 - cw) / 2).toFixed(5)), Number(((1 - ch) / 2).toFixed(5)), Number(cw.toFixed(5)), Number(ch.toFixed(5))];
+      }
+      invalidateViewCaches(true); ui.tool = 'select'; markChanged({ message: a ? `Centre crop ${el.textContent.trim()}` : 'Crop removed' }); renderAll();
+      break;
+    }
+    case 'auto-tone': case 'auto-wb': {
+      if (!sel || sel.type !== 'adjustment' || sel.reference_asset) { toast('Select the Base Grade or an adjustment layer first.', 'info'); break; }
+      try {
+        setBusy(el, true);
+        const res = await api(`/api/projects/${pid()}/auto`, { method: 'POST', body: { mode: action === 'auto-tone' ? 'tone' : 'wb', layer_id: sel.id } });
+        pushHistory(); Object.assign(sel.adjustments, res.adjustments); markChanged({ message: action === 'auto-tone' ? 'Auto tone applied — sliders are yours to refine' : 'Auto white balance applied' }); renderLeftPanel();
+        toast(action === 'auto-tone' ? 'Auto tone set the sliders. Adjust anything that feels off.' : 'White balance balanced from neutral tones.', 'success');
+      } catch (e) { toast(e.message, 'error'); } finally { setBusy(el, false); }
+      break;
+    }
+    case 'reset-adj': {
+      if (!sel || sel.type !== 'adjustment') break;
+      pushHistory(); const keepRef = sel.adjustments?.reference_strength ?? 75; sel.adjustments = { ...META.adjustments.reduce((o, s) => (o[s.key] = s.default, o), {}), tone_curve: 'linear' };
+      if (sel.reference_asset) sel.adjustments.reference_strength = keepRef;
+      markChanged({ message: 'Layer reset' }); renderLeftPanel(); break;
+    }
+    case 'toggle-mask': ui.showMask = !ui.showMask; renderLeftPanel(); scheduleOverlay(); break;
+    case 'mask-mode': ui.maskMode = el.dataset.mode; ui.tool = 'brush'; ensureBrushAllowed(); renderLeftPanel(); updateChrome(); break;
+    case 'tool': {
+      const tool = el.dataset.tool;
+      if ((tool === 'brush' || tool === 'retouch') && !isIdentityTransform()) { toast('Reset the frame first — brush tools use original canvas coordinates.', 'info'); break; }
+      ui.tool = tool; ui.draft = null; ui.cursor = null; renderLeftPanel(); updateChrome(); scheduleOverlay();
+      if (tool === 'brush') setCalmMessage('Mask brush ready. Paint gently — every stroke is a new reversible step.');
+      if (tool === 'retouch') setCalmMessage('Retouch paints on a safe copy. The original photo is untouched.');
+      break;
+    }
+    case 'auto-mask': await runAutoMask(el.dataset.kind, el); break;
+    case 'detect-objects': await runDetect(el); break;
+    case 'pick-object': {
+      const d = ui.detections[Number(el.dataset.index)]; if (!d) break;
+      await runAutoMask('object', el, d.box);
+      break;
+    }
+    case 'clear-detections': ui.detections = []; renderLeftPanel(); scheduleOverlay(); break;
+    case 'remove-mask': {
+      if (!sel || !sel.mask) break; pushHistory(); sel.mask = null; ui.maskCache.clear(); markChanged({ message: `Mask removed from ${sel.name}` }); renderLeftPanel(); break;
+    }
+    case 'edit-mask': ui.tool = 'brush'; ui.tab = 'masks'; ensureBrushAllowed(); renderAll(); break;
+    case 'add-adjustment': {
+      pushHistory(); const n = state.layers.filter(l => l.type === 'adjustment' && !l.reference_asset && l.id !== 'base').length + 1;
+      const layer = { id: uid('l_'), type: 'adjustment', name: `Adjustment ${n}`, visible: true, opacity: 1.0, blend_mode: 'normal', mask: null, adjustments: { ...META.adjustments.reduce((o, s) => (o[s.key] = s.default, o), {}), tone_curve: 'linear' }, reference_asset: null };
+      state.layers.push(layer); state.selected_layer = layer.id; ui.tab = 'adjust'; markChanged({ message: 'Adjustment layer added — edit the sliders, then add a mask if you want it local.' }); renderAll();
+      break;
+    }
+    case 'duplicate-layer': {
+      const src = state.layers.find(l => l.id === (el.dataset.layer || sel?.id)); if (!src) break;
+      pushHistory(); const idx = state.layers.findIndex(l => l.id === src.id); const copy = clone(src); copy.id = src.id === 'base' ? uid('l_') : uid('l_');
+      copy.name = src.id === 'base' ? 'Base Grade copy' : `${src.name} copy`; copy.mask = src.mask || null; if (src.id === 'base') copy.id = uid('l_');
+      state.layers.splice(idx + 1, 0, copy); state.selected_layer = copy.id; markChanged({ message: `${copy.name} created` }); renderAll(); break;
+    }
+    case 'delete-layer': {
+      const id = el.dataset.layer || sel?.id; const layer = state.layers.find(l => l.id === id); if (!layer) break;
+      if (layer.id === 'base') { toast('The Base Grade keeps its name and cannot be deleted — use Reset instead.', 'info'); break; }
+      pushHistory(); const idx = state.layers.findIndex(l => l.id === id); state.layers.splice(idx, 1); state.selected_layer = state.layers[Math.max(0, idx - 1)]?.id || state.layers[0].id; markChanged({ message: `${layer.name} removed — undo is available` }); renderAll(); break;
+    }
+    case 'move-up': case 'move-down': {
+      if (!sel) break; const i = state.layers.findIndex(l => l.id === sel.id); const j = action === 'move-up' ? i + 1 : i - 1;
+      if (j < 0 || j >= state.layers.length) break; pushHistory(); [state.layers[i], state.layers[j]] = [state.layers[j], state.layers[i]]; markChanged({ message: 'Layer order updated' }); renderLeftPanel(); break;
+    }
+    case 'add-overlay': els.fileOverlay.click(); break;
+    case 'add-reference': case 'upload-reference': ui.tab = 'reference'; renderLeftPanel(); els.fileRef.click(); break;
+    case 'add-sky-tab': ui.tab = 'sky'; renderAll(); break;
+    case 'apply-preset': await applyPreset(el.dataset.preset); break;
+    case 'apply-sky': await applySky(el.dataset.sky); break;
+    case 'upload-sky': els.fileSky.click(); break;
+    default: break;
+  }
+}
+function setBusy(el, on) { if (!el) return; el.disabled = on; el.classList.toggle('busy', on); }
+function selectLayer(id) {
+  if (!state || !state.layers.some(l => l.id === id)) return;
+  state.selected_layer = id; ui.activeSlider = null; ui.activeProp = null;
+  renderAll();
+}
+function ensureBrushAllowed() {
+  if (isIdentityTransform()) return true;
+  ui.tool = 'select'; toast('Reset the frame before painting — masks use the original canvas.', 'info'); return false;
+}
+
+/* slider / select events */
+function liveOutputFor(el, value) {
+  const row = el.closest('.slider-row'); if (!row) return;
+  const key = el.dataset.adj || el.dataset.prop || el.dataset.ui;
+  const out = row.querySelector('output');
+  if (out) {
+    const spec = el.dataset.adj ? (specFor(key) || { key, min: 0, max: 100, step: 1, default: 0 }) : el.dataset.prop ? { key, min: Number(el.min), max: Number(el.max), step: Number(el.step), default: 1 } : { key, min: Number(el.min), max: Number(el.max), step: Number(el.step), default: 0 };
+    if (key === 'exposure') out.textContent = fmtVal(spec, Number(value));
+    else if (key === 'opacity' || key === 'skyStrength' || key === 'sky_strength') out.textContent = `${Math.round(Number(value))}%`;
+    else if (key === 'brushSize') out.textContent = `${Math.round(Number(value) / 10)} px`;
+    else if (key === 'maskFeather') out.textContent = `${Number(value)} px`;
+    else if (key === 'skyFeather' || key === 'sky_feather') out.textContent = Number(value).toFixed(1);
+    else if (key === 'brushHardness') out.textContent = `${Math.round(Number(value))}%`;
+    else out.textContent = (spec.min < 0) ? fmtVal(spec, Number(value)) : `${Math.round(Number(value))}${spec.max === 100 && (key.includes('strength') || key.includes('Hardness')) ? '%' : ''}`;
+  }
+  const spec = { min: Number(el.min), max: Number(el.max) };
+  el.style.setProperty('--fill', `${clamp((Number(value) - spec.min) / Math.max(1e-6, spec.max - spec.min) * 100, 0, 100)}%`);
+}
+function onPanelInput(ev) {
+  const el = ev.target;
+  if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+  if (el.matches('input[type="range"][data-adj]')) {
+    const key = el.dataset.adj; const sel = selectedLayer(); if (!sel || sel.type !== 'adjustment') return;
+    if (ui.activeSlider !== key) { pushHistory(); ui.activeSlider = key; }
+    sel.adjustments[key] = Number(el.value);
+    const row = el.closest('.slider-row'); if (row) { row.classList.add('modified'); liveOutputFor(el, el.value); }
+    scheduleSync(55); scheduleOverlay();
+    return;
+  }
+  if (el.matches('input[type="range"][data-prop]')) {
+    const key = el.dataset.prop; const sel = selectedLayer(); if (!sel) return;
+    if (ui.activeProp !== key) { pushHistory(); ui.activeProp = key; }
+    if (key === 'opacity') sel.opacity = clamp(Number(el.value) / 100, 0, 1);
+    else if (key === 'sky_strength') sel.sky_strength = Number(el.value);
+    else if (key === 'sky_feather') sel.sky_feather = Number(el.value);
+    liveOutputFor(el, el.value); scheduleSync(55); return;
+  }
+  if (el.matches('input[type="range"][data-ui]')) {
+    const key = el.dataset.ui; ui[key] = Number(el.value); liveOutputFor(el, el.value);
+    if (key === 'brushSize' || key === 'maskFeather') updateChrome();
+    return;
+  }
+  if (el.matches('input[type="checkbox"][data-prop-check]')) {
+    const sel = selectedLayer(); if (!sel) return; pushHistory(); if (el.dataset.propCheck === 'sky_flip') sel.sky_flip = el.checked; markChanged({}); return;
+  }
+  if (el.matches('input[type="checkbox"][data-ui-check]')) {
+    const key = el.dataset.uiCheck; ui[key] = el.checked; return;
+  }
+  if (el.matches('select[data-adj="tone_curve"]')) {
+    const sel = selectedLayer(); if (!sel) return; pushHistory(); sel.adjustments.tone_curve = el.value; markChanged({ message: `Tone curve: ${el.options[el.selectedIndex].text}` }); renderLeftPanel(); return;
+  }
+  if (el.matches('select[data-prop="blend_mode"]')) {
+    const sel = selectedLayer(); if (!sel) return; pushHistory(); sel.blend_mode = el.value; markChanged({ message: `Blend mode: ${el.options[el.selectedIndex].text}` }); return;
+  }
+}
+function onPanelChange(ev) {
+  const el = ev.target;
+  if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+  if (el.matches('input[data-adj]') && el.type === 'range') { ui.activeSlider = null; scheduleSync(0); }
+  else if (el.matches('input[data-prop]') && el.type === 'range') { ui.activeProp = null; scheduleSync(0); }
+  else if (el.id === 'layer-name-input') {
+    const sel = selectedLayer(); if (!sel) return; const v = el.value.trim() || sel.name; if (v !== sel.name) { pushHistory(); sel.name = v; markChanged({ message: 'Layer renamed' }); renderLeftPanel(); }
+  }
+}
+function onPanelDblClick(ev) {
+  const lab = ev.target.closest('[data-reset-adj]'); if (!lab) return;
+  const key = lab.dataset.resetAdj; const sel = selectedLayer(); if (!sel || sel.type !== 'adjustment') return;
+  const def = defaultFor(key); if (Math.abs(Number(sel.adjustments?.[key] ?? def) - def) < 1e-9) return;
+  pushHistory(); sel.adjustments[key] = def; markChanged({ message: `${lab.textContent} reset` }); renderAll();
+}
+
+let previewTimer = null;
+function scheduleOverlay() { if (previewTimer) return; previewTimer = requestAnimationFrame(() => { previewTimer = null; drawOverlay(); }); }
+
+/* ------------------------------------------------------------------ actions calling backend */
+async function runAutoMask(kind, el, box = null) {
+  if (!state) return; const sel = selectedLayer(); if (!sel) return;
+  if (kind === 'object' && !box) return;
+  pushHistory();
+  try {
+    setBusy(el, true); setStatus(`Building ${kind} mask…`); setCalmMessage('Selecting carefully. Nothing is applied until the mask settles.');
+    const res = await api(`/api/projects/${pid()}/mask/auto`, { method: 'POST', body: { kind, layer_id: sel.id, feather: ui.maskFeather, box: box || undefined } });
+    ui.maskCache.clear();
+    adoptDoc(res.project, { preserveView: true });
+    if (kind === 'faces' && res.boxes?.length) { ui.detections = res.boxes; ui.showDetections = true; }
+    if (kind === 'sky' || kind === 'subject' || kind === 'background') ui.showMask = true;
+    setSaveState('saved');
+    renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
+    setStatus(`${kind[0].toUpperCase() + kind.slice(1)} mask ready · covers ${Math.round((res.covers || 0) * 100)}%`);
+    setCalmMessage('Mask created. Refine it with the brush, or remove it any time from Layers.');
+  } catch (e) { popHistory(); toast(`Mask failed: ${e.message}`, 'error'); }
+  finally { setBusy(el, false); scheduleOverlay(); }
+}
+async function runDetect(el) {
+  try {
+    setBusy(el, true); setStatus('Looking for objects on device…');
+    const res = await api(`/api/projects/${pid()}/detect`, { method: 'POST' });
+    ui.detections = res.detections || []; ui.showDetections = true; ui.tool = 'select';
+    renderLeftPanel(); updateChrome(); drawOverlay();
+    if (ui.detections.length) { toast(`${ui.detections.length} object${ui.detections.length > 1 ? 's' : ''} found — click a box or chip.`, 'success'); setStatus('Objects detected — click a box to mask it'); }
+    else { toast('No common objects found. Try Subject mask or paint the mask yourself.', 'info'); setStatus('No objects detected'); }
+  } catch (e) { toast(`Object detection failed: ${e.message}`, 'error'); } finally { setBusy(el, false); }
+}
+async function applyPreset(presetId) {
+  const preset = META.presets.find(p => p.id === presetId); if (!preset) return;
+  const target = presetTarget(); if (!target) return;
+  pushHistory();
+  const defs = META.adjustments.reduce((o, s) => (o[s.key] = s.default, o), {}); defs.tone_curve = 'linear';
+  target.adjustments = { ...defs, ...preset.values };
+  state.selected_layer = target.id; ui.tab = 'adjust'; ui.activeSlider = null;
+  markChanged({ message: `Look applied: ${preset.name}` }); renderAll();
+  toast(preset.id === 'original' ? 'Back to the clean original grade.' : `${preset.name} applied — sliders are ready to refine.`, 'success');
+  setCalmMessage('A starting point, not a cage. Nudge any slider until it feels like yours.');
+  if (preset.id === 'original') await runSync();
+}
+async function applySky(skyId) {
+  pushHistory();
+  try {
+    setStatus('Building sky mask and blending sky…'); setLoading(true, 'Blending sky…');
+    const res = await api(`/api/projects/${pid()}/sky`, { method: 'POST', body: { sky_asset: skyId, strength: ui.skyStrength, feather: ui.skyFeather, flip: ui.skyFlip } });
+    ui.maskCache.clear(); adoptDoc(res.project, { preserveView: true }); ui.showMask = true; setSaveState('saved');
+    renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
+    toast('Sky layer added. Adjust strength or edit its mask in Layers.', 'success');
+    setStatus('Sky replaced — mask is editable'); setCalmMessage('New sky blended. If an edge feels busy, paint its mask gently.');
+  } catch (e) { popHistory(); toast(`Sky failed: ${e.message}`, 'error'); }
+  finally { setLoading(false); scheduleOverlay(); }
+}
+async function uploadSkyFile(file) {
+  if (!file) return; pushHistory();
+  try {
+    setLoading(true, 'Reading sky photo…'); const fd = new FormData(); fd.append('file', file); fd.append('strength', String(ui.skyStrength)); fd.append('feather', String(ui.skyFeather)); fd.append('flip', String(ui.skyFlip));
+    const res = await api(`/api/projects/${pid()}/sky/upload`, { method: 'POST', body: fd });
+    ui.maskCache.clear(); adoptDoc(res.project, { preserveView: true }); setSaveState('saved'); renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
+    toast('Custom sky added and blended.', 'success');
+    setStatus('Custom sky blended — adjust its strength in Layers'); setCalmMessage('New sky blended. If an edge feels busy, paint its mask gently.');
+  } catch (e) { popHistory(); toast(`Sky upload failed: ${e.message}`, 'error'); } finally { setLoading(false); scheduleOverlay(); }
+}
+async function uploadReferenceFile(file) {
+  if (!file) return; const before = state ? snapshot() : null; if (state) pushHistory();
+  try {
+    setLoading(true, 'Reading reference photo…');
+    if (!state) { toast('Open a photo first, then add a reference.', 'info'); setLoading(false); return; }
+    const fd = new FormData(); fd.append('file', file);
+    const doc = await api(`/api/projects/${pid()}/reference`, { method: 'POST', body: fd });
+    ui.maskCache.clear(); adoptDoc(doc, { preserveView: true }); ui.tab = 'adjust'; setSaveState('saved'); renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
+    toast('Reference match added — adjust strength in the Adjust panel.', 'success');
+    setStatus('Colour reference match added — strength 75%'); setCalmMessage('Colour reference applied. Lower the strength if it starts to feel unlike your photo.');
+  } catch (e) { if (state) popHistory(); toast(`Reference failed: ${e.message}`, 'error'); } finally { setLoading(false); }
+}
+async function uploadOverlayFile(file) {
+  if (!file || !state) return; pushHistory();
+  try {
+    const fd = new FormData(); fd.append('file', file);
+    const doc = await api(`/api/projects/${pid()}/overlay`, { method: 'POST', body: fd });
+    ui.maskCache.clear(); adoptDoc(doc, { preserveView: true }); ui.tab = 'layers'; setSaveState('saved'); renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
+    toast('Image layer added. Lower opacity or blend it in Layers.', 'success');
+    setStatus('Image overlay layer added — opacity 85%'); setCalmMessage('Overlay added on its own layer. Lower its opacity or blend it to taste.');
+  } catch (e) { popHistory(); toast(`Overlay failed: ${e.message}`, 'error'); }
+}
+
+/* ------------------------------------------------------------------ stage drawing */
+function dpr() { return Math.min(2, window.devicePixelRatio || 1); }
+function fitSizeCanvases() {
+  const st = els.stage; if (!st) return;
+  const w = Math.max(1, st.clientWidth), h = Math.max(1, st.clientHeight); const d = dpr();
+  for (const c of [els.photoCanvas, els.overlayCanvas]) {
+    const W = Math.round(w * d), H = Math.round(h * d);
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  }
+}
+function stageMetrics(useBefore = false) {
+  const st = els.stage; const cw = st.clientWidth, ch = st.clientHeight;
+  const bmp = useBefore && ui.beforeBitmap ? ui.beforeBitmap : ui.previewBitmap;
+  if (!bmp) return null;
+  const bw = bmp.width, bh = bmp.height; const pad = Math.max(18, Math.min(42, cw * .035));
+  const fit = Math.min((cw - pad * 2) / bw, (ch - pad * 2) / bh);
+  const zoom = clamp(ui.zoom, .25, 18); const s = fit * zoom; const w = bw * s, h = bh * s;
+  return { x: cw / 2 + ui.panX - w / 2, y: ch / 2 + ui.panY - h / 2, w, h, s, fit, cw, ch, bw, bh, zoom };
+}
+function drawPhoto() {
+  const cv = els.photoCanvas; const ctx = cv.getContext('2d'); const d = dpr();
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!state || !ui.previewBitmap) return;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  const m = stageMetrics(ui.beforeHold || ui.compare); if (!m) return;
+  const mAfter = stageMetrics(false) || m;
+  const r = { x: mAfter.x, y: mAfter.y, w: mAfter.w, h: mAfter.h };
+  ctx.save();
+  ctx.shadowColor = 'rgba(4, 16, 44, 0.32)'; ctx.shadowBlur = 28; ctx.shadowOffsetY = 12;
+  ctx.fillStyle = 'rgba(0,0,0,0.01)'; ctx.fillRect(r.x, r.y, r.w, r.h);
+  ctx.restore();
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  const before = ui.beforeBitmap;
+  if ((ui.compare || ui.beforeHold) && before) {
+    const mb = stageMetrics(true);
+    const rb = { x: mb.x, y: mb.y, w: mb.w, h: mb.h };
+    if (ui.beforeHold) {
+      ctx.drawImage(before, r.x, r.y, r.w, r.h);
+    } else {
+      const sx = r.x + r.w * ui.split;
+      ctx.drawImage(before, rb.x, rb.y, rb.w, rb.h);
+      // after image clipped to right side of split
+      ctx.save(); ctx.beginPath(); ctx.rect(sx, r.y - 2, Math.max(0, r.x + r.w - sx) + 2, r.h + 4); ctx.clip();
+      ctx.drawImage(ui.previewBitmap, r.x, r.y, r.w, r.h); ctx.restore();
+      // divider
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = 8;
+      ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(sx, r.y - 6); ctx.lineTo(sx, r.y + r.h + 6); ctx.stroke();
+      ctx.shadowColor = 'transparent';
+      const cy = r.y + r.h / 2;
+      ctx.fillStyle = 'rgba(255,255,255,.96)'; ctx.beginPath(); ctx.arc(sx, cy, 15, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(20,40,80,.22)'; ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = '#17315E'; ctx.font = '600 11px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('◀ ▶', sx, cy + 0.5);
+      ctx.fillStyle = 'rgba(9, 20, 44, .55)'; ctx.font = '700 10px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillText('BEFORE', r.x + 12, r.y + 18);
+      ctx.textAlign = 'right'; ctx.fillText('AFTER', r.x + r.w - 12, r.y + 18);
+      ctx.restore();
+    }
+    ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,.22)'; ctx.lineWidth = 1; ctx.strokeRect(r.x + .5, r.y + .5, r.w - 1, r.h - 1); ctx.restore();
+  } else {
+    ctx.drawImage(ui.previewBitmap, r.x, r.y, r.w, r.h);
+    ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.lineWidth = 1; ctx.strokeRect(r.x + .5, r.y + .5, r.w - 1, r.h - 1); ctx.restore();
+  }
+}
+function tintColor() {
+  const th = document.documentElement.dataset.theme || 'rastergator';
+  return th === 'rastergator' || th === 'paper-calm' || th === 'forest-mist' ? '#0C8BF5' : '#72F2FF';
+}
+async function ensureMaskTint(maskId) {
+  if (!maskId) return null;
+  const key = `${pid()}|${maskId}|${document.documentElement.dataset.theme}`;
+  if (ui.maskCache.has(key)) return ui.maskCache.get(key);
+  try {
+    const res = await fetch(`/api/projects/${pid()}/masks/${encodeURIComponent(maskId)}?t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const bmp = await createImageBitmap(await res.blob());
+    const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height; const cx = c.getContext('2d');
+    cx.drawImage(bmp, 0, 0);
+    const img = cx.getImageData(0, 0, c.width, c.height); const d = img.data;
+    const hex = tintColor(); const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+    for (let i = 0; i < d.length; i += 4) { const a = d[i]; d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = a; }
+    cx.putImageData(img, 0, 0); bmp.close && bmp.close();
+    ui.maskCache.set(key, c); return c;
+  } catch (_) { return null; }
+}
+function drawOverlay() {
+  const cv = els.overlayCanvas; const ctx = cv.getContext('2d'); const d = dpr();
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!state || !ui.previewBitmap) return;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  const m = stageMetrics(ui.beforeHold && !ui.compare); if (!m) return;
+  const rect = m;
+  const identity = isIdentityTransform(state.transform);
+  const sel = selectedLayer();
+
+  // 1) selected layer mask overlay
+  if (identity && !ui.compare && !ui.beforeHold && ui.showMask && sel?.mask) {
+    const key = `${pid()}|${sel.mask}|${document.documentElement.dataset.theme}`;
+    if (ui.maskCache.has(key)) {
+      ctx.save(); ctx.globalAlpha = 0.42; ctx.imageSmoothingEnabled = true; ctx.drawImage(ui.maskCache.get(key), rect.x, rect.y, rect.w, rect.h); ctx.restore();
+    } else {
+      ensureMaskTint(sel.mask).then(() => drawOverlay());
+    }
+  }
+
+  // 2) detection boxes
+  if (identity && !ui.compare && !ui.beforeHold && ui.detections.length) {
+    ui.boxRects = [];
+    ui.detections.slice(0, 12).forEach((det, i) => {
+      const [bx, by, bw, bh] = det.box; const x = rect.x + bx * rect.w, y = rect.y + by * rect.h, w = bw * rect.w, h = bh * rect.h;
+      ui.boxRects.push({ i, x, y, w, h, det });
+      ctx.save();
+      ctx.fillStyle = 'rgba(10, 180, 255, .07)'; ctx.fillRect(x, y, w, h);
+      ctx.lineWidth = 3.2; ctx.strokeStyle = 'rgba(4, 16, 36, .45)'; ctx.strokeRect(x - 1.6, y - 1.6, w + 3.2, h + 3.2);
+      ctx.lineWidth = 1.7; ctx.strokeStyle = '#7DF9FF'; ctx.strokeRect(x, y, w, h);
+      const label = `${det.label} ${Math.round(det.confidence * 100)}%`;
+      ctx.font = '650 11px system-ui, sans-serif'; const tw = ctx.measureText(label).width + 14;
+      const ly = Math.max(rect.y + 2, y - 22);
+      ctx.fillStyle = 'rgba(5, 20, 40, .88)'; ctx.beginPath(); ctx.roundRect(x, ly, tw, 20, 6); ctx.fill();
+      ctx.fillStyle = '#C9FBFF'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(label, x + 7, ly + 10.5);
+      ctx.restore();
+    });
+  } else ui.boxRects = [];
+
+  // 3) draft brush stroke + cursor
+  if (identity && !ui.compare && !ui.beforeHold && (ui.tool === 'brush' || ui.tool === 'retouch')) {
+    if (ui.draft && ui.draft.points.length) {
+      const pts = ui.draft.points.map(p => [rect.x + p[0] * rect.w, rect.y + p[1] * rect.h]);
+      const rad = Math.max(2, ui.brushSize / 1000 * rect.w);
+      const col = ui.tool === 'retouch' ? 'rgba(255, 110, 140, .55)' : (ui.maskMode === 'subtract' ? 'rgba(255, 110, 140, .50)' : 'rgba(90, 235, 255, .50)');
+      ctx.save(); ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.lineWidth = rad * 2;
+      ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]); ctx.stroke();
+      if (pts.length === 1) { ctx.beginPath(); ctx.arc(pts[0][0], pts[0][1], rad, 0, Math.PI * 2); ctx.fill(); }
+      ctx.restore();
+    }
+    if (ui.cursor && ui.cursor.over) {
+      const rad = Math.max(2, ui.brushSize / 1000 * rect.w);
+      const col = ui.tool === 'retouch' || ui.maskMode === 'subtract' ? '#FF8FA3' : '#7DF9FF';
+      ctx.save(); ctx.beginPath(); ctx.arc(ui.cursor.x, ui.cursor.y, rad, 0, Math.PI * 2); ctx.lineWidth = 2.4; ctx.strokeStyle = 'rgba(0,10,25,.55)'; ctx.stroke(); ctx.lineWidth = 1.4; ctx.strokeStyle = col; ctx.stroke();
+      ctx.beginPath(); ctx.arc(ui.cursor.x, ui.cursor.y, 2.2, 0, Math.PI * 2); ctx.fillStyle = col; ctx.fill(); ctx.restore();
+    }
+  }
+}
+function drawAll() { fitSizeCanvases(); drawPhoto(); drawOverlay(); }
+
+/* ------------------------------------------------------------------ stage interactions */
+function imgNorm(ev) {
+  const m = stageMetrics(false); if (!m) return null;
+  const r = els.stage.getBoundingClientRect(); const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  return { mx, my, m, nx: (mx - m.x) / m.w, ny: (my - m.y) / m.h, inside: mx >= m.x && mx <= m.x + m.w && my >= m.y && my <= m.y + m.h };
+}
+function zoomAt(mx, my, factor) {
+  const m = stageMetrics(false); if (!m) return;
+  const nx = (mx - m.x) / m.w, ny = (my - m.y) / m.h;
+  const newZoom = clamp(ui.zoom * factor, .3, 16); if (Math.abs(newZoom - ui.zoom) < 1e-4) return;
+  ui.zoom = newZoom; const fit = m.fit; const w = m.bw * fit * ui.zoom, h = m.bh * fit * ui.zoom;
+  ui.panX = mx - nx * w - m.cw / 2 + w / 2; ui.panY = my - ny * h - m.ch / 2 + h / 2;
+  clampPan(m); updateZoomLabel(); updateChrome(); drawAll();
+}
+function clampPan(m) {
+  if (!m) return; const pad = 60;
+  const limX = Math.max(0, (m.bw * m.fit * ui.zoom - m.cw) / 2 + pad);
+  const limY = Math.max(0, (m.bh * m.fit * ui.zoom - m.ch) / 2 + pad);
+  if (ui.zoom <= 1.02) { ui.panX = 0; ui.panY = 0; } else { ui.panX = clamp(ui.panX, -limX, limX); ui.panY = clamp(ui.panY, -limY, limY); }
+}
+function resetView() { ui.zoom = 1; ui.panX = 0; ui.panY = 0; updateZoomLabel(); updateChrome(); drawAll(); }
+function onWheel(ev) {
+  if (!state || !ui.previewBitmap) return; ev.preventDefault();
+  const r = els.stage.getBoundingClientRect(); zoomAt(ev.clientX - r.left, ev.clientY - r.top, Math.exp(-ev.deltaY * 0.0015));
+}
+function onStageDown(ev) {
+  if (!state || !ui.previewBitmap) return;
+  els.stage.focus({ preventScroll: true });
+  if (window.innerWidth <= 760 && isDrawerOpen()) { closeDrawer(); return; }
+  const p = imgNorm(ev); if (!p) return;
+  // split handle drag
+  if (ui.compare && !ui.beforeHold) {
+    const r = stageMetrics(false);
+    const sx = r ? r.x + r.w * ui.split : -1;
+    if (Math.abs(p.mx - sx) < 24 && p.my > p.m.y - 16 && p.my < p.m.y + p.m.h + 16) {
+      ui.splitDrag = { pointerId: ev.pointerId }; els.stage.setPointerCapture(ev.pointerId); ev.preventDefault(); return;
+    }
+  }
+  const left = ev.button === 0;
+  // middle button or Space held always pans
+  const forcePan = ev.button === 1 || (left && (ui.spaceDown || ev.altKey));
+  // clicking a detected object box in Select mode turns it into a mask
+  if (!forcePan && left && ui.tool === 'select' && isIdentityTransform() && ui.detections.length && p.inside) {
+    const hit = ui.boxRects.find(b => p.mx >= b.x && p.mx <= b.x + b.w && p.my >= b.y && p.my <= b.y + b.h);
+    if (hit) { runAutoMask('object', null, hit.det.box); ev.preventDefault(); return; }
+  }
+  // dragging in Select mode while zoomed pans the photo
+  const selectPan = left && ui.tool === 'select' && ui.zoom > 1.02 && !ui.compare && p.inside;
+  if (forcePan || selectPan) {
+    ui.panning = { pointerId: ev.pointerId, sx: ev.clientX, sy: ev.clientY, px: ui.panX, py: ui.panY };
+    els.stage.setPointerCapture(ev.pointerId); els.stage.classList.add('panning'); ev.preventDefault(); return;
+  }
+  if (!left) return;
+  // brush / retouch
+  if ((ui.tool === 'brush' || ui.tool === 'retouch') && p.inside) {
+    if (!ensureBrushAllowed()) return;
+    ui.draft = { tool: ui.tool, pointerId: ev.pointerId, points: [[clamp(p.nx, 0, 1), clamp(p.ny, 0, 1)]], lastX: p.mx, lastY: p.my };
+    els.stage.setPointerCapture(ev.pointerId); ev.preventDefault(); drawOverlay();
+  }
+}
+function onStageMove(ev) {
+  if (!state) return;
+  const r = els.stage.getBoundingClientRect(); const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  if (ui.splitDrag) {
+    const p = imgNorm(ev); if (p) { ui.split = clamp((p.mx - p.m.x) / p.m.w, 0.04, 0.96); drawPhoto(); }
+    return;
+  }
+  if (ui.panning) {
+    ui.panX = ui.panning.px + (ev.clientX - ui.panning.sx); ui.panY = ui.panning.py + (ev.clientY - ui.panning.sy);
+    clampPan(stageMetrics(false)); drawAll();
+    return;
+  }
+  if (ui.draft) {
+    const p = imgNorm(ev); if (!p) return;
+    if (Math.hypot(p.mx - ui.draft.lastX, p.my - ui.draft.lastY) >= 2.5) {
+      ui.draft.points.push([clamp(p.nx, 0, 1), clamp(p.ny, 0, 1)]); ui.draft.lastX = p.mx; ui.draft.lastY = p.my; drawOverlay();
+    }
+    return;
+  }
+  if (ui.tool === 'brush' || ui.tool === 'retouch') {
+    const p = imgNorm(ev); ui.cursor = { x: mx, y: my, over: !!p && p.inside };
+    scheduleOverlay();
+  }
+}
+async function onStageUp(ev) {
+  if (ui.splitDrag) { ui.splitDrag = null; try { els.stage.releasePointerCapture(ev.pointerId); } catch (_) {} return; }
+  if (ui.panning) { ui.panning = null; els.stage.classList.remove('panning'); try { els.stage.releasePointerCapture(ev.pointerId); } catch (_) {} return; }
+  if (ui.draft) {
+    const draft = ui.draft; ui.draft = null; scheduleOverlay();
+    if (draft.points.length === 0) return;
+    // simplify stroke points (keep ends, every 2nd) to keep payload small
+    let pts = draft.points; if (pts.length > 80) { const step = Math.ceil(pts.length / 60); pts = pts.filter((_, i) => i % step === 0 || i === pts.length - 1); }
+    const stroke = { mode: draft.tool === 'retouch' ? 'add' : ui.maskMode, points: pts, radius: clamp(ui.brushSize / 1000, .004, .3), hardness: ui.brushHardness };
+    if (draft.tool === 'brush') await submitBrush([stroke]); else await submitRetouch([stroke]);
+  }
+}
+function onStageLeave() { if (ui.cursor) { ui.cursor = null; scheduleOverlay(); } }
+
+async function submitBrush(strokes) {
+  const sel = selectedLayer(); if (!sel) return;
+  pushHistory();
+  try {
+    setStatus('Painting mask…');
+    const res = await api(`/api/projects/${pid()}/mask/brush`, { method: 'POST', body: { layer_id: sel.id, mask_id: sel.mask || null, strokes, feather: 0 } });
+    adoptDoc(res.project, { preserveView: true }); ui.showMask = true; ui.maskCache.clear(); setSaveState('saved');
+    renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
+    setStatus('Mask stroke saved — undo restores the previous shape');
+  } catch (e) { popHistory(); toast(`Brush failed: ${e.message}`, 'error'); }
+}
+async function submitRetouch(strokes) {
+  pushHistory();
+  try {
+    setStatus('Healing a safe copy…'); setCalmMessage('Healing on a copy. If it is not right, undo brings the photo straight back.');
+    const res = await api(`/api/projects/${pid()}/retouch`, { method: 'POST', body: { strokes, radius: 6 } });
+    ui.beforeBitmap = null; adoptDoc(res.project, { preserveView: true }); setSaveState('saved');
+    renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
+    setStatus('Retouch applied to a new copy — original still preserved'); toast('Healed a copy. Undo restores the previous version.', 'success');
+  } catch (e) { popHistory(); toast(`Retouch failed: ${e.message}`, 'error'); }
+}
+
+/* ------------------------------------------------------------------ popovers / recents / theme / help */
+function closePopovers() { [els.popRecent, els.popTheme, els.popHelp].forEach(p => p && p.classList.add('hidden')); }
+function positionPopover(el, trigger) {
+  if (!trigger) return;
+  if (window.innerWidth <= 760) { el.style.left = ''; el.style.right = ''; return; }
+  const host = document.querySelector('.topbar').getBoundingClientRect();
+  const r = trigger.getBoundingClientRect();
+  const w = el.offsetWidth;
+  const alignLeft = trigger.dataset.align === 'left';
+  const left = clamp(alignLeft ? r.left : r.right - w, 8, Math.max(8, window.innerWidth - w - 8));
+  el.style.left = `${left - host.left}px`; el.style.right = 'auto';
+}
+function togglePopover(el, trigger) {
+  const willOpen = el.classList.contains('hidden'); closePopovers();
+  if (willOpen) { el.classList.remove('hidden'); positionPopover(el, trigger); }
+  return willOpen;
+}
+async function refreshRecents(silent = false) {
+  try {
+    const data = await api('/api/projects'); recents = data.projects || []; lastRecentsRefresh = Date.now();
+    renderRecentPopover(); renderEmptyRecents();
+  } catch (_) { if (!silent) toast('Could not read recent projects.', 'error'); }
+}
+function fmtDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso); const now = new Date(); const diff = (now - d) / 1000;
+  if (diff < 60) return 'just now'; if (diff < 3600) return `${Math.round(diff / 60)} min ago`; if (diff < 86400) return `${Math.round(diff / 3600)} h ago`;
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+function renderRecentPopover() {
+  const el = els.popRecent;
+  el.innerHTML = `<div class="pop-title"><h3>Recent projects</h3><span>${recents.length} on this device</span></div>` + (recents.length ? recents.slice(0, 12).map(r => `<div class="recent-item" data-recent="${esc(r.id)}" role="button" tabindex="0"><img src="${r.thumb}" alt="" loading="lazy"><div class="ri-main"><b>${esc(r.name)}</b><small>${r.width} × ${r.height} · ${fmtDate(r.updated_at)}</small></div><button class="icon-btn sm ri-del" data-del-recent="${esc(r.id)}" title="Delete project">${icon('trash', 14)}</button></div>`).join('') : '<div class="pop-empty">Nothing here yet. Open a photo or try the demo valley.</div>');
+}
+function renderEmptyRecents() {
+  const el = els.emptyRecents; if (!el) return;
+  el.innerHTML = recents.slice(0, 4).map(r => `<button class="empty-recent" data-recent="${esc(r.id)}"><img src="${r.thumb}" alt="" loading="lazy">${esc(r.name)}</button>`).join('');
+  if (recents.length && !$('#empty-open')) return;
+}
+function buildThemePopover() {
+  els.popTheme.innerHTML = `<div class="pop-title"><h3>Appearance</h3><span>1 default + 5 calm themes</span></div>` + META.themes.map(t => `<button class="theme-item" data-theme-id="${t.id}" type="button"><span class="theme-swatches">${t.swatch.map(c => `<i style="background:${c}"></i>`).join('')}</span><span><b>${esc(t.name)}${t.id === 'rastergator' ? ' · default' : ''}</b><small>${esc(t.note)}</small></span></button>`).join('') + `<div class="notice" style="margin-top:8px"><span>${icon('leaf', 15)}</span><div>Muted surfaces keep attention on your photo. Colour is saved for meaning: primary actions, masks and warnings. Theme choice stays on this device.</div></div>`;
+}
+function buildHelpPopover() {
+  els.popHelp.innerHTML = `<div class="pop-title"><h3>RasterGator ${esc(META.version)}</h3><span>${META.local_first ? 'local · private' : ''}</span></div>
+    <div class="help-section"><h4>Shortcuts</h4>${META.shortcuts.map(s => `<div class="help-row"><kbd>${esc(s.keys)}</kbd><span>${esc(s.action)}</span></div>`).join('')}</div>
+    <div class="help-section"><h4>What is real under the hood</h4>
+      <div class="help-row"><span>Layers &amp; masks</span><span>non-destructive NumPy / OpenCV</span></div>
+      <div class="help-row"><span>Object detection</span><span>YOLOv8n ONNX, on device</span></div>
+      <div class="help-row"><span>Sky &amp; subject</span><span>connected colour + GrabCut matte</span></div>
+      <div class="help-row"><span>Tone reference</span><span>CIELAB statistics matching</span></div>
+      <div class="help-row"><span>Retouch</span><span>OpenCV inpainting on a safe copy</span></div>
+      <div class="help-row"><span>Privacy</span><span>no uploads, no accounts, no telemetry</span></div>
+    </div>
+    <div class="help-section"><h4>Calm by design</h4><p style="margin:0;font-size:11.8px;line-height:1.55;color:var(--muted)">One clear next step, forgiving undo, quiet autosave, restrained colour and reduced-motion support keep cognitive load low — especially when you are working against a clock.</p></div>`;
+}
+function applyTheme(id) {
+  if (!META.themes.some(t => t.id === id)) id = 'rastergator';
+  document.documentElement.dataset.theme = id; localStorage.setItem('rg-theme', id);
+  buildThemePopover();
+  $$('.theme-item', els.popTheme).forEach(b => b.classList.toggle('active', b.dataset.themeId === id));
+  ui.maskCache.clear(); if (lastHist) drawHistogram(lastHist); scheduleOverlay();
+}
+function setFocus(on) {
+  ui.focus = on; document.documentElement.dataset.focus = on ? 'true' : 'false'; localStorage.setItem('rg-focus', on ? '1' : '0');
+  ui.tool = ui.tool === 'select' ? 'select' : ui.tool; updateChrome(); setTimeout(() => { fitSizeCanvases(); drawAll(); }, 80);
+  if (on) { setCalmMessage('Calm Focus is on. Only the essentials remain — the photo, your current tools, and export.'); closePopovers(); }
+  setStatus(on ? 'Calm Focus mode — essentials only' : 'Calm Focus off');
+}
+function setReducedMotion(on) {
+  ui.reducedMotion = on; document.documentElement.dataset.reducedMotion = on ? 'true' : 'false'; localStorage.setItem('rg-reduced-motion', on ? '1' : '0'); updateChrome();
+}
+
+/* ------------------------------------------------------------------ export modal */
+function openExportModal() {
+  if (!state) return;
+  const W = state.canvas.width, H = state.canvas.height; const tr = state.transform || {};
+  const root = els.modalRoot;
+  root.innerHTML = `<div class="modal-card"><div class="modal-head"><div><h2>Export photo</h2><p>Full resolution, colour-managed sRGB. Layered project and original stay untouched.</p></div><button class="icon-btn" id="modal-close" type="button">${icon('x', 18)}</button></div>
+    <div class="modal-body">
+      <div class="row"><span class="stat-pill">${icon('image', 14)} ${W} × ${H} px source</span>${tr.crop ? '<span class="stat-pill">Cropped</span>' : ''}${tr.rotate ? `<span class="stat-pill">${tr.rotate}° rotated</span>` : ''}<span class="stat-pill">${icon('shield', 14)} sRGB</span></div>
+      <div class="export-grid">
+        <label class="field"><span>File format</span><select id="exp-format"><option value="jpeg">JPEG · universal</option><option value="png">PNG · lossless</option><option value="webp">WebP · compact</option></select></label>
+        <label class="field"><span>Quality</span><select id="exp-quality"><option value="92">92 · recommended</option><option value="97">97 · maximum</option><option value="85">85 · smaller file</option></select></label>
+      </div>
+      <div class="modal-check">${icon('info', 16)}<span id="exp-note">JPEG at quality 92 keeps excellent detail and a small, shareable file. Use PNG when you need lossless output.</span></div>
+    </div>
+    <div class="modal-foot"><button class="btn quiet" id="modal-cancel" type="button">Not yet</button><button class="btn primary" id="exp-download" type="button">${icon('download', 16)} Download photo</button></div></div>`;
+  root.classList.remove('hidden');
+  const close = () => { root.classList.add('hidden'); root.innerHTML = ''; };
+  $('#modal-close').onclick = close; $('#modal-cancel').onclick = close;
+  root.onclick = (ev) => { if (ev.target === root) close(); };
+  $('#exp-format').onchange = (ev) => { const q = $('#exp-quality'); q.disabled = ev.target.value === 'png'; $('#exp-note').textContent = ev.target.value === 'png' ? 'PNG is lossless — ideal for archiving and further editing.' : ev.target.value === 'webp' ? 'WebP is compact and supports excellent colour; great for the web.' : 'JPEG at quality 92 keeps excellent detail and a small, shareable file. Use PNG when you need lossless output.'; };
+  $('#exp-download').onclick = async () => {
+    const fmt = $('#exp-format').value, q = $('#exp-quality').value;
+    const url = `/api/projects/${pid()}/export?format=${encodeURIComponent(fmt)}&quality=${encodeURIComponent(q)}`;
+    try {
+      const a = document.createElement('a'); a.href = url; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
+      toast('Export prepared — the download should appear in your browser.', 'success'); setStatus('Exporting full-resolution image…');
+      setCalmMessage('Exported. Your original and layered project remain safe here.');
+      close();
+    } catch (e) { toast('Export failed. Try PNG or a lower quality setting.', 'error'); }
+  };
+}
+
+/* ------------------------------------------------------------------ keyboard / events */
+function openTab(tab, { openDrawerOnMobile = true } = {}) {
+  ui.tab = tab; ui.keepPanelScroll = 0;
+  if (openDrawerOnMobile && window.innerWidth <= 760) openDrawer();
+  renderAll();
+}
+function isTypingTarget(t) { return t && (t.tagName === 'INPUT' && !['range', 'checkbox'].includes(t.type) || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable); }
+function onKeyDown(ev) {
+  const typing = isTypingTarget(ev.target);
+  const mod = ev.ctrlKey || ev.metaKey;
+  if (ev.key === 'Escape') {
+    closePopovers();
+    if (!els.modalRoot.classList.contains('hidden')) { els.modalRoot.classList.add('hidden'); els.modalRoot.innerHTML = ''; }
+    else if (window.innerWidth <= 760 && isDrawerOpen()) closeDrawer();
+    return;
+  }
+  if (mod && ev.key.toLowerCase() === 'z') { ev.preventDefault(); if (ev.shiftKey) redo(); else undo(); return; }
+  if (mod && ev.key.toLowerCase() === 'y') { ev.preventDefault(); redo(); return; }
+  if (mod && ev.key.toLowerCase() === 's') { ev.preventDefault(); if (state) { runSync(); toast('Saved locally. Nothing leaves this device.', 'success'); } return; }
+  if (mod && ev.key.toLowerCase() === 'e') { ev.preventDefault(); if (state) openExportModal(); return; }
+  if (typing || mod || ev.altKey) return;
+  if (ev.code === 'Space') {
+    if (['BUTTON', 'A'].includes(ev.target.tagName)) return;
+    ev.preventDefault(); if (!ui.spaceDown) { ui.spaceDown = true; els.stage.classList.add('panning'); } return;
+  }
+  const k = ev.key;
+  if (k === '\\') { ev.preventDefault(); if (!state) return; ui.beforeHold = true; ensureBefore(); drawAll(); return; }
+  if (k === '/') { ev.preventDefault(); if (state) toggleCompare(); return; }
+  const lower = k.length === 1 ? k.toLowerCase() : k;
+  if (lower === 'b') { if (state) activateTool('brush'); return; }
+  if (lower === 'r') { if (state) activateTool('retouch'); return; }
+  if (lower === 'v') { if (state) activateTool('select'); return; }
+  if (lower === 't') { if (state) openTab('reference'); return; }
+  if (lower === 'f') { ev.preventDefault(); setFocus(!ui.focus); return; }
+  if (lower === 'm') { openTab('masks'); return; }
+  if (lower === 'a') { openTab('adjust'); return; }
+  if (lower === 'l') { openTab('layers'); return; }
+  if (lower === 'p') { openTab('presets'); return; }
+  if (lower === 'k') { openTab('sky'); return; }
+  if (!state) return;
+  if (k === '0') { ev.preventDefault(); resetView(); return; }
+  if (k === '=' || k === '+') { ev.preventDefault(); stepZoom(1.25); return; }
+  if (k === '-' || k === '_') { ev.preventDefault(); stepZoom(0.8); return; }
+  if (k === '[' || k === ']') {
+    ev.preventDefault(); const delta = k === ']' ? 8 : -8; ui.brushSize = clamp(ui.brushSize + delta, 8, 220);
+    $$('input[data-ui="brushSize"]').forEach((el) => { el.value = ui.brushSize; el.style.setProperty('--fill', `${(ui.brushSize - 8) / 212 * 100}%`); liveOutputFor(el, el.value); });
+    updateChrome(); scheduleOverlay(); return;
+  }
+}
+function onKeyUp(ev) {
+  if (ev.code === 'Space') { ui.spaceDown = false; els.stage.classList.remove('panning'); }
+  if (ev.key === '\\') { if (ui.beforeHold) { ui.beforeHold = false; drawAll(); } }
+}
+function activateTool(tool) {
+  if (!state) return;
+  if ((tool === 'brush' || tool === 'retouch') && !isIdentityTransform()) { toast('Reset the frame before using the brush tools.', 'info'); return; }
+  ui.tool = tool; ui.draft = null; ui.cursor = null; ui.tab = 'masks';
+  if (window.innerWidth <= 760) openDrawer();
+  renderLeftPanel(); updateChrome(); drawOverlay();
+  if (tool === 'brush') setCalmMessage('Mask brush ready. Paint gently — every stroke is a new reversible step.');
+  if (tool === 'retouch') setCalmMessage('Retouch paints on a safe copy. The original photo is untouched.');
+}
+function stepZoom(f) { const m = stageMetrics(false); if (!m) return; zoomAt(m.cw / 2, m.ch / 2, f); }
+function toggleCompare() {
+  if (!state) return;
+  ui.compare = !ui.compare; if (ui.compare) ensureBefore(); drawAll(); updateChrome();
+  setStatus(ui.compare ? 'Before / after split — drag the handle to compare' : 'Single view');
+}
+
+/* ------------------------------------------------------------------ boot */
+const ELEMENT_IDS = {
+  leftPanel: 'left-panel', rightPanel: 'right-panel', stage: 'stage', emptyState: 'empty-state', canvasStack: 'canvas-stack',
+  photoCanvas: 'photo-canvas', overlayCanvas: 'overlay-canvas', loadingVeil: 'loading-veil', loadingText: 'loading-text',
+  dropVeil: 'drop-veil', emptyDropIc: 'drop-veil-ic', stageHint: 'stage-hint', toasts: 'toasts', modalRoot: 'modal-root',
+  docName: 'doc-name', saveState: 'save-state', saveText: 'save-text', brandHome: 'brand-home', workspace: 'workspace',
+  btnDrawer: 'btn-drawer', btnImport: 'btn-import', btnRecent: 'btn-recent', btnUndo: 'btn-undo', btnRedo: 'btn-redo',
+  btnBefore: 'btn-before', btnCompare: 'btn-compare', btnFocus: 'btn-focus', btnTheme: 'btn-theme', btnHelp: 'btn-help', btnExport: 'btn-export',
+  btnFocusRight: 'btn-focus-right', btnMotion: 'btn-motion', calmMessage: 'calm-message', calmTimer: 'calm-timer',
+  statusMessage: 'status-message', statusRender: 'status-render', statusSession: 'status-session', statusHint: 'status-hint', statusTool: 'status-tool', statusLocal: 'status-local',
+  chipDims: 'chip-dims', chipLayer: 'chip-layer', toolStatus: 'tool-status', zoomLabel: 'zoom-label', zoomOut: 'zoom-out', zoomIn: 'zoom-in', zoomFit: 'zoom-fit',
+  factOriginal: 'fact-original', factCanvas: 'fact-canvas', factLayers: 'fact-layers',
+  histCanvas: 'hist-canvas', histShadow: 'hist-shadow', histClip: 'hist-clip', histHigh: 'hist-high',
+  popRecent: 'pop-recent', popTheme: 'pop-theme', popHelp: 'pop-help', emptyRecents: 'empty-recents', emptyOpen: 'empty-open', emptyDemo: 'empty-demo',
+  fileImport: 'file-import', fileSky: 'file-sky', fileRef: 'file-ref', fileOverlay: 'file-overlay',
+};
+async function boot() {
+  for (const [key, id] of Object.entries(ELEMENT_IDS)) els[key] = document.getElementById(id);
+  setDrawer(window.innerWidth > 760);
+  wireStaticIcons();
+  try { META = await api('/api/meta'); }
+  catch (e) {
+    document.getElementById('app').classList.remove('booting');
+    els.emptyState.querySelector('.empty-copy').textContent = 'The local RasterGator backend is not responding. Start the app with RasterGator.bat (or python -m rastergator) and refresh this page.';
+    toast('Backend not reachable. Start RasterGator and refresh.', 'error', 8000); return;
+  }
+  buildThemePopover(); buildHelpPopover();
+  applyTheme(localStorage.getItem('rg-theme') || 'rastergator');
+  ui.focus = localStorage.getItem('rg-focus') === '1'; document.documentElement.dataset.focus = ui.focus ? 'true' : 'false';
+  ui.reducedMotion = localStorage.getItem('rg-reduced-motion') === '1'; document.documentElement.dataset.reducedMotion = ui.reducedMotion ? 'true' : 'false';
+
+  // top bar
+  els.brandHome.onclick = () => { if (state) openTab('adjust', { openDrawerOnMobile: false }); else els.emptyOpen?.focus(); };
+  els.btnImport.onclick = () => els.fileImport.click();
+  els.emptyOpen.onclick = () => els.fileImport.click(); els.emptyDemo.onclick = createDemo;
+  els.fileImport.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) createFromFile(f); };
+  els.fileSky.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) uploadSkyFile(f); };
+  els.fileRef.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) uploadReferenceFile(f); };
+  els.fileOverlay.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) uploadOverlayFile(f); };
+  els.btnUndo.onclick = undo; els.btnRedo.onclick = redo;
+  const holdStart = () => { if (!state) return; ui.beforeHold = true; ensureBefore(); drawAll(); };
+  const holdEnd = () => { if (ui.beforeHold) { ui.beforeHold = false; drawAll(); } };
+  els.btnBefore.addEventListener('pointerdown', holdStart);
+  els.btnBefore.addEventListener('pointerup', holdEnd);
+  els.btnBefore.addEventListener('pointercancel', holdEnd);
+  els.btnBefore.addEventListener('pointerleave', holdEnd);
+  els.btnBefore.addEventListener('click', (ev) => { if (ev.detail === 0) { holdStart(); setTimeout(holdEnd, 700); } });
+  els.btnCompare.onclick = toggleCompare;
+  els.btnFocus.onclick = () => setFocus(!ui.focus); els.btnFocusRight.onclick = () => setFocus(!ui.focus); els.btnMotion.onclick = () => setReducedMotion(!ui.reducedMotion);
+  els.btnExport.onclick = openExportModal;
+  els.btnTheme.onclick = (ev) => { ev.stopPropagation(); togglePopover(els.popTheme, els.btnTheme); };
+  els.btnHelp.onclick = (ev) => { ev.stopPropagation(); togglePopover(els.popHelp, els.btnHelp); };
+  els.btnRecent.onclick = async (ev) => { ev.stopPropagation(); const open = togglePopover(els.popRecent, els.btnRecent); if (open) await refreshRecents(); };
+  if (els.btnDrawer) els.btnDrawer.onclick = () => { if (isDrawerOpen()) closeDrawer(); else openDrawer(); };
+  els.popTheme.onclick = (ev) => { const t = ev.target.closest('[data-theme-id]'); if (t) applyTheme(t.dataset.themeId); };
+  els.popRecent.addEventListener('click', async (ev) => {
+    const del = ev.target.closest('[data-del-recent]');
+    if (del) {
+      ev.stopPropagation(); const id = del.dataset.delRecent;
+      try {
+        await api(`/api/projects/${id}`, { method: 'DELETE' });
+        if (state?.id === id) {
+          pendingSync = false; clearTimeout(syncTimer); syncTimer = null;
+          state = null; history = []; redoStack = []; ui.previewBitmap = null; ui.beforeBitmap = null;
+          els.emptyState.classList.remove('hidden'); els.canvasStack.classList.add('hidden'); els.stageHint.classList.add('hidden');
+          els.docName.value = 'No photo open'; els.chipDims.textContent = '—'; els.chipLayer.textContent = '—';
+          els.factOriginal.textContent = '—'; els.factCanvas.textContent = '—'; els.factLayers.textContent = '—';
+          els.btnExport.disabled = true; els.docName.disabled = true; els.btnCompare.disabled = true; els.btnBefore.disabled = true;
+          els.btnUndo.disabled = true; els.btnRedo.disabled = true; els.histCanvas.getContext('2d').clearRect(0, 0, els.histCanvas.width, els.histCanvas.height);
+          els.statusRender.textContent = ''; els.statusSession.textContent = ''; els.calmMessage.textContent = 'Take your time. Nothing here is final until you export.';
+          history.length = 0;
+          if (location.hash) history.replaceState(null, '', location.pathname);
+          renderAll(); drawAll();
+        }
+        await refreshRecents(true); renderRecentPopover();
+        toast('Project deleted from this device.', 'info');
+      } catch (e) { toast(e.message, 'error'); }
+      return;
+    }
+    const item = ev.target.closest('[data-recent]'); if (item) openProject(item.dataset.recent);
+  });
+  els.popRecent.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { const item = ev.target.closest('[data-recent]'); if (item && !ev.target.closest('[data-del-recent]')) openProject(item.dataset.recent); }
+  });
+  els.emptyRecents.addEventListener('click', (ev) => { const b = ev.target.closest('[data-recent]'); if (b) openProject(b.dataset.recent); });
+  document.addEventListener('click', (ev) => { if (!ev.target.closest('.popover') && !ev.target.closest('#btn-theme,#btn-help,#btn-recent')) closePopovers(); });
+
+  // left panel events
+  els.leftPanel.addEventListener('click', onPanelClick);
+  els.leftPanel.addEventListener('input', onPanelInput);
+  els.leftPanel.addEventListener('change', onPanelChange);
+  els.leftPanel.addEventListener('dblclick', onPanelDblClick);
+  $$('.rail-btn').forEach((b) => b.addEventListener('click', () => {
+    const tab = b.dataset.tab;
+    if (state && ui.tab === tab) {
+      if (window.innerWidth <= 760) { if (isDrawerOpen()) closeDrawer(); else openDrawer(); }
+      return;
+    }
+    openTab(tab);
+  }));
+
+  // stage events
+  els.stage.addEventListener('wheel', onWheel, { passive: false });
+  els.stage.addEventListener('pointerdown', onStageDown);
+  els.stage.addEventListener('pointermove', onStageMove);
+  els.stage.addEventListener('pointerup', onStageUp);
+  els.stage.addEventListener('pointercancel', onStageUp);
+  els.stage.addEventListener('pointerleave', onStageLeave);
+  els.stage.addEventListener('contextmenu', (ev) => { if (state) ev.preventDefault(); });
+  els.zoomIn.onclick = () => stepZoom(1.25); els.zoomOut.onclick = () => stepZoom(0.8); els.zoomFit.onclick = resetView; els.zoomLabel.onclick = resetView;
+
+  window.addEventListener('keydown', onKeyDown); window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', () => { ui.spaceDown = false; els.stage.classList.remove('panning'); if (ui.beforeHold) { ui.beforeHold = false; drawAll(); } });
+  const onResize = () => {
+    if (window.innerWidth > 760) { ui.drawerOpen = true; document.getElementById('app')?.classList.add('drawer-open'); }
+    else if (!ui.drawerOpen) document.getElementById('app')?.classList.remove('drawer-open');
+    closePopovers();
+    fitSizeCanvases(); clampPan(stageMetrics(false)); drawAll();
+  };
+  window.addEventListener('resize', onResize);
+  document.addEventListener('visibilitychange', () => { if (document.hidden && state && pendingSync) flushSync(); });
+  window.addEventListener('beforeunload', () => {
+    if (!state || !pendingSync) return;
+    try {
+      const body = JSON.stringify({ layers: state.layers, selected_layer: state.selected_layer, transform: state.transform, base_asset: state.base_asset, name: state.name });
+      fetch(`/api/projects/${pid()}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {});
+    } catch (_) {}
+  });
+  if (window.ResizeObserver) new ResizeObserver(() => { fitSizeCanvases(); clampPan(stageMetrics(false)); drawAll(); }).observe(els.stage);
+  els.docName.addEventListener('change', () => {
+    if (!state) return; const v = els.docName.value.trim() || 'Untitled'; state.name = v; els.docName.value = v;
+    scheduleSync(0); setSaveState('saving'); setStatus('Project renamed');
+  });
+  els.docName.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') els.docName.blur(); if (ev.key === 'Escape') { els.docName.value = state?.name || ''; els.docName.blur(); } });
+
+  // drag & drop (file import anywhere)
+  const hasFiles = (ev) => ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files');
+  window.addEventListener('dragenter', (ev) => { if (!hasFiles(ev)) return; ev.preventDefault(); ui.dragDepth++; els.dropVeil.classList.remove('hidden'); });
+  window.addEventListener('dragover', (ev) => { if (!hasFiles(ev)) return; ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; });
+  window.addEventListener('dragleave', (ev) => { if (!hasFiles(ev)) return; ui.dragDepth = Math.max(0, ui.dragDepth - 1); if (ui.dragDepth === 0) els.dropVeil.classList.add('hidden'); });
+  window.addEventListener('drop', (ev) => {
+    if (!hasFiles(ev)) return; ev.preventDefault(); ui.dragDepth = 0; els.dropVeil.classList.add('hidden');
+    const f = ev.dataTransfer.files?.[0]; if (f) createFromFile(f);
+  });
+
+  // session clock
+  const tick = () => {
+    const elapsed = Math.floor((Date.now() - sessionStart) / 1000); const mm = String(Math.floor(elapsed / 60)).padStart(2, '0'); const ss = String(elapsed % 60).padStart(2, '0');
+    if (els.calmTimer) els.calmTimer.textContent = state ? `${mm}:${ss}` : '00:00';
+    if (els.statusSession) els.statusSession.textContent = state ? `session ${mm}:${ss}` : '';
+  };
+  setInterval(tick, 1000);
+
+  // tiny test / debugging hooks
+  window.RasterGator = { getState: () => state, getUi: () => ui, openProject, createDemo, createFromFile, openExportModal, api, flushSync, toast };
+
+  await refreshRecents(true);
+  renderAll();
+  fitSizeCanvases(); drawPhoto();
+  tick();
+  const m = location.hash.match(/^#p\/([a-f0-9]{8,32})$/);
+  if (m) await openProject(m[1]); else if (!state) els.emptyState.classList.remove('hidden');
+  requestAnimationFrame(() => document.getElementById('app').classList.remove('booting'));
+}
+
+boot().catch((e) => {
+  console.error(e);
+  try {
+    document.getElementById('app')?.classList.remove('booting');
+    document.getElementById('toasts').innerHTML = `<div class="toast error">${icon('info', 17)}<div><b>Startup error.</b> ${esc(e.message)}</div></div>`;
+  } catch (_) {}
+});

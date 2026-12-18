@@ -1,0 +1,31 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "RasterGator: create venv + install",
+      "type": "shell",
+      "command": "${command:python.interpreterPath} -m pip install -r requirements-dev.txt",
+      "problemMatcher": []
+    },
+    {
+      "label": "RasterGator: run app",
+      "type": "shell",
+      "command": "${command:python.interpreterPath} -m rastergator --no-browser",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "RasterGator: pytest",
+      "type": "shell",
+      "command": "${command:python.interpreterPath} -m pytest -q",
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "RasterGator: regenerate synthetic demo & sky assets",
+      "type": "shell",
+      "command": "${command:python.interpreterPath} scripts/make_assets.py && ${command:python.interpreterPath} scripts/make_skies.py",
+      "problemMatcher": []
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "RasterGator: run app",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "rastergator",
+      "args": ["--no-browser", "--port", "8765"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "RasterGator: FastAPI (uvicorn reload)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": ["rastergator.app:app", "--host", "127.0.0.1", "--port", "8765", "--reload"],
+      "cwd": "${workspaceFolder}",
+      "env": { "RASTERGATOR_DATA": "${workspaceFolder}/data" },
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "RasterGator: current pytest file",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["-q", "${file}"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    }
+  ]
+}

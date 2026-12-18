@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en" data-theme="rastergator">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="RasterGator — a calm, local-first, non-destructive photo editor with real layers, masks, object detection, sky replacement and colour reference matching.">
+  <meta name="theme-color" content="#F2F6FD">
+  <title>RasterGator — calm, capable photo editing</title>
+  <link rel="icon" type="image/png" href="/static/img/rastergator.png">
+  <link rel="apple-touch-icon" href="/static/img/rastergator.png">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#stage">Skip to the photo canvas</a>
+  <div id="app" class="app booting">
+    <header class="topbar" role="banner">
+      <button class="brand" id="brand-home" type="button" title="RasterGator home">
+        <img src="/static/img/rastergator.png" alt="RasterGator" class="brand-mark" width="34" height="34">
+        <span class="brand-text"><b>Raster</b><span>Gator</span></span>
+      </button>
+      <div class="doc-area">
+        <input id="doc-name" class="doc-name" type="text" value="No photo open" aria-label="Project name" maxlength="100" spellcheck="false" disabled>
+        <span id="save-state" class="save-pill" data-state="idle"><i></i><span id="save-text">Local · private</span></span>
+      </div>
+      <button class="btn ghost only-narrow" id="btn-drawer" type="button" title="Show or hide editing tools" aria-controls="left-panel" aria-expanded="false"></button>
+      <div class="top-actions" role="toolbar" aria-label="Project actions">
+        <button class="btn ghost" id="btn-import" type="button" title="Open another photo (replaces current project)" aria-label="Open photo"></button>
+        <button class="btn ghost" id="btn-recent" type="button" title="Recent projects" data-align="left" aria-label="Recent projects" aria-haspopup="true"></button>
+        <span class="sep"></span>
+        <button class="icon-btn" id="btn-undo" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled></button>
+        <button class="icon-btn" id="btn-redo" type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled></button>
+        <span class="sep"></span>
+        <button class="btn quiet" id="btn-before" type="button" title="Hold to see the original photo (\\)" aria-label="Hold to see original"></button>
+        <button class="btn quiet" id="btn-compare" type="button" title="Before / after split (/)" aria-label="Before and after split" aria-pressed="false"></button>
+        <button class="btn quiet" id="btn-focus" type="button" title="Calm Focus mode (F)" aria-label="Calm Focus mode" aria-pressed="false"></button>
+        <button class="btn quiet" id="btn-theme" type="button" title="Choose an appearance theme" aria-label="Appearance themes" aria-haspopup="true"></button>
+        <button class="icon-btn" id="btn-help" type="button" title="Shortcuts &amp; about" aria-label="Shortcuts and about" aria-haspopup="true"></button>
+        <button class="btn primary" id="btn-export" type="button" title="Export the finished photo (Ctrl+E)" aria-label="Export photo" disabled></button>
+      </div>
+
+      <div id="pop-recent" class="popover hidden" role="dialog" aria-label="Recent projects"></div>
+      <div id="pop-theme" class="popover theme-pop hidden" role="dialog" aria-label="Appearance themes"></div>
+      <div id="pop-help" class="popover help-pop hidden" role="dialog" aria-label="Help"></div>
+    </header>
+
+    <main class="workspace" id="workspace">
+      <nav class="rail" aria-label="Editing tools" id="tool-rail">
+        <button class="rail-btn active" data-tab="adjust" type="button" title="Adjust (A)"><span class="rail-ic"></span><span class="rail-lb">Adjust</span></button>
+        <button class="rail-btn" data-tab="layers" type="button" title="Layers (L)"><span class="rail-ic"></span><span class="rail-lb">Layers</span></button>
+        <button class="rail-btn" data-tab="masks" type="button" title="Masks (M)"><span class="rail-ic"></span><span class="rail-lb">Masks</span></button>
+        <button class="rail-btn" data-tab="presets" type="button" title="Looks (P)"><span class="rail-ic"></span><span class="rail-lb">Looks</span></button>
+        <button class="rail-btn" data-tab="sky" type="button" title="Sky (K)"><span class="rail-ic"></span><span class="rail-lb">Sky</span></button>
+        <button class="rail-btn" data-tab="reference" type="button" title="Tone reference (T)"><span class="rail-ic"></span><span class="rail-lb">Tone ref</span></button>
+      </nav>
+
+      <aside class="panel left-panel" id="left-panel" aria-label="Tool panel"></aside>
+
+      <section class="stage-wrap" aria-label="Canvas">
+        <div class="stagebar">
+          <div class="stagebar-left">
+            <span class="chip" id="chip-dims">—</span>
+            <span class="chip subtle" id="chip-layer">—</span>
+          </div>
+          <div class="stagebar-right">
+            <span id="tool-status" class="tool-status"></span>
+            <div class="zoom-group" role="group" aria-label="Zoom">
+              <button class="icon-btn sm" id="zoom-out" type="button" title="Zoom out (−)" aria-label="Zoom out"></button>
+              <button class="zoom-read" id="zoom-label" type="button" title="Reset zoom to fit">100%</button>
+              <button class="icon-btn sm" id="zoom-in" type="button" title="Zoom in (+)" aria-label="Zoom in"></button>
+              <button class="icon-btn sm" id="zoom-fit" type="button" title="Fit to screen (0)" aria-label="Fit to screen"></button>
+            </div>
+          </div>
+        </div>
+        <div id="stage" class="stage" tabindex="0" aria-label="Photo canvas. Zoom with the wheel, Space + drag to pan, backslash shows the original.">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-inner">
+              <img src="/static/img/rastergator.png" alt="" class="empty-logo" width="88" height="88">
+              <p class="eyebrow">Calm, capable photo editing</p>
+              <h1>Finish the photo.<br><em>Skip the friction.</em></h1>
+              <p class="empty-copy">Layers, precise masks, sky replacement, colour reference matching and real object detection — local, private and non-destructive. Your original is never changed.</p>
+              <div class="empty-actions">
+                <button class="btn primary lg" id="empty-open" type="button">Open a photo</button>
+                <button class="btn soft lg" id="empty-demo" type="button">Try the demo valley</button>
+              </div>
+              <p class="drop-hint">or drop an image here &nbsp;·&nbsp; JPEG, PNG, WebP, TIFF, BMP &nbsp;·&nbsp; up to 80 MP</p>
+              <div id="empty-recents" class="empty-recents"></div>
+            </div>
+          </div>
+          <div id="canvas-stack" class="canvas-stack hidden">
+            <canvas id="photo-canvas"></canvas>
+            <canvas id="overlay-canvas"></canvas>
+          </div>
+          <div id="stage-hint" class="stage-hint hidden"></div>
+          <div id="drop-veil" class="drop-veil hidden"><div class="drop-veil-in"><span id="drop-veil-ic"></span><b>Drop to open</b><span>Your current project is saved locally first</span></div></div>
+          <div id="loading-veil" class="loading-veil hidden"><div class="spinner"></div><span id="loading-text">Rendering preview…</span></div>
+        </div>
+        <div class="stagefoot">
+          <span id="status-hint">Space + drag to pan · scroll to zoom · \ shows the original</span>
+          <span id="status-tool" class="status-tool"></span>
+        </div>
+      </section>
+
+      <aside class="panel right-panel" id="right-panel" aria-label="Inspector">
+        <section class="card hist-card">
+          <div class="card-head"><h3>Histogram</h3><span class="mini-legend"><i class="r"></i>R<i class="g"></i>G<i class="b"></i>B</span></div>
+          <canvas id="hist-canvas" width="520" height="190" aria-label="RGB histogram of the edited photo"></canvas>
+          <div class="exposure-strip"><span id="hist-shadow">—</span><span id="hist-clip">Clipping —</span><span id="hist-high">—</span></div>
+        </section>
+
+        <section class="card info-card">
+          <div class="card-head"><h3>Photo</h3><span class="badge-soft">sRGB</span></div>
+          <dl class="facts">
+            <div><dt>Original</dt><dd id="fact-original">—</dd></div>
+            <div><dt>Canvas</dt><dd id="fact-canvas">—</dd></div>
+            <div><dt>Layers</dt><dd id="fact-layers">—</dd></div>
+            <div><dt>Protection</dt><dd class="good">Non-destructive</dd></div>
+          </dl>
+        </section>
+
+        <section class="card calm-card">
+          <div class="card-head"><h3>Calm brief</h3><span class="calm-timer" id="calm-timer">00:00</span></div>
+          <p class="calm-lead" id="calm-message">Take your time. Nothing here is final until you export.</p>
+          <ul class="calm-checks">
+            <li><span class="tick"></span>Original preserved, edits are layers</li>
+            <li><span class="tick"></span>Every change can be undone</li>
+            <li><span class="tick"></span>Saved quietly on this device</li>
+          </ul>
+          <div class="calm-actions">
+            <button class="btn soft sm" id="btn-focus-right" type="button">Enter Calm Focus</button>
+            <button class="btn quiet sm" id="btn-motion" type="button" aria-pressed="false">Reduce motion</button>
+          </div>
+          <p class="calm-note">Built on calm-technology and progressive-disclosure principles: one clear next step, muted surfaces, colour kept for meaning.</p>
+        </section>
+
+        <section class="card keys-card">
+          <div class="card-head"><h3>Quick keys</h3></div>
+          <div class="keyrow"><kbd>\</kbd><span>Hold for original</span></div>
+          <div class="keyrow"><kbd>/</kbd><span>Before / after split</span></div>
+          <div class="keyrow"><kbd>B</kbd><span>Paint mask brush</span></div>
+          <div class="keyrow"><kbd>R</kbd><span>Retouch (heal) brush</span></div>
+          <div class="keyrow"><kbd>T</kbd><span>Tone reference tab</span></div>
+          <div class="keyrow"><kbd>F</kbd><span>Calm Focus mode</span></div>
+          <div class="keyrow"><kbd>0</kbd><span>Fit photo to screen</span></div>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="statusbar" role="status">
+      <div class="status-left"><span class="local-dot"></span><span id="status-local">Local only — your photos never leave this computer</span></div>
+      <div class="status-mid" id="status-message">Ready</div>
+      <div class="status-right"><span id="status-render"></span><span id="status-session"></span></div>
+    </footer>
+
+    <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+    <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+
+    <input type="file" id="file-import" accept="image/*" hidden>
+    <input type="file" id="file-sky" accept="image/*" hidden>
+    <input type="file" id="file-ref" accept="image/*" hidden>
+    <input type="file" id="file-overlay" accept="image/png,image/webp,image/*" hidden>
+  </div>
+  <noscript><p style="padding:24px;font-family:system-ui">RasterGator needs JavaScript. Start the app locally and enable JavaScript in your browser.</p></noscript>
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

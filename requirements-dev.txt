@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=8.0
+httpx>=0.27
+# Optional: browser UI tests (tests/e2e). Needs Google Chrome or `playwright install chromium`.
+playwright>=1.45

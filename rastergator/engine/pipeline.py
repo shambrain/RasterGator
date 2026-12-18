@@ -1,0 +1,236 @@
+"""Non-destructive compositing pipeline: layers, blend modes, masks, sky replacement, crop/flip/rotate."""
+from __future__ import annotations
+
+import os
+import cv2
+import numpy as np
+
+from .adjust import apply_adjustments, default_adjustments, reference_match
+
+BUNDLED_SKIES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static", "assets", "skies")
+
+
+def load_image_any(path: str) -> np.ndarray:
+    data = np.fromfile(path, dtype=np.uint8)
+    im = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+    if im is None:
+        raise FileNotFoundError(path)
+    return im
+
+
+def _bgr8(im: np.ndarray) -> np.ndarray:
+    if im.ndim == 2:
+        return cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
+    if im.shape[2] == 4:
+        return im[:, :, :3]
+    return im
+
+
+def resize_cover(im: np.ndarray, w: int, h: int) -> np.ndarray:
+    ih, iw = im.shape[:2]
+    s = max(w / max(1, iw), h / max(1, ih))
+    nw, nh = max(w, int(round(iw * s))), max(h, int(round(ih * s)))
+    r = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+    x = (nw - w) // 2; y = (nh - h) // 2
+    return r[y:y + h, x:x + w]
+
+
+def resize_contain(im: np.ndarray, w: int, h: int) -> tuple[np.ndarray, tuple[int, int]]:
+    ih, iw = im.shape[:2]
+    s = min(w / max(1, iw), h / max(1, ih))
+    nw, nh = max(1, int(round(iw * s))), max(1, int(round(ih * s)))
+    r = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+    return r, ((w - nw) // 2, (h - nh) // 2)
+
+
+def _blend(base: np.ndarray, top: np.ndarray, mode: str) -> np.ndarray:
+    if mode in ("normal", "", None):
+        return top
+    b = base.astype(np.float32) / 255.0
+    t = top.astype(np.float32) / 255.0
+    if mode == "multiply":
+        r = b * t
+    elif mode == "screen":
+        r = 1.0 - (1.0 - b) * (1.0 - t)
+    elif mode == "overlay":
+        r = np.where(b <= 0.5, 2 * b * t, 1 - 2 * (1 - b) * (1 - t))
+    elif mode == "soft_light":
+        r = (1 - 2 * t) * b * b + 2 * t * b
+    elif mode == "darken":
+        r = np.minimum(b, t)
+    elif mode == "lighten":
+        r = np.maximum(b, t)
+    elif mode == "luminosity":
+        lb = cv2.cvtColor(b, cv2.COLOR_BGR2LAB)
+        lt = cv2.cvtColor(t, cv2.COLOR_BGR2LAB)
+        lb[:, :, 0] = lt[:, :, 0]
+        r = cv2.cvtColor(lb, cv2.COLOR_LAB2BGR)
+    elif mode == "color":
+        lb = cv2.cvtColor(b, cv2.COLOR_BGR2LAB)
+        lt = cv2.cvtColor(t, cv2.COLOR_BGR2LAB)
+        lb[:, :, 1] = lt[:, :, 1]; lb[:, :, 2] = lt[:, :, 2]
+        r = cv2.cvtColor(lb, cv2.COLOR_LAB2BGR)
+    else:
+        r = t
+    return np.clip(r * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
+def blend_layer(base: np.ndarray, top: np.ndarray, mask: np.ndarray | None, opacity: float = 1.0, mode: str = "normal") -> np.ndarray:
+    """Blend top over base using blend mode, layer opacity and optional 0..1 mask."""
+    if base.shape[:2] != top.shape[:2]:
+        top = cv2.resize(top, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_AREA)
+    blended = _blend(base, top, mode or "normal")
+    a = np.full(base.shape[:2], float(np.clip(opacity, 0, 1)), np.float32)
+    if mask is not None:
+        m = mask
+        if m.shape[:2] != base.shape[:2]:
+            m = cv2.resize(m, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_LINEAR)
+        a = a * (m.astype(np.float32) / 255.0)
+    a = np.clip(a, 0, 1)[..., None]
+    out = base.astype(np.float32) * (1 - a) + blended.astype(np.float32) * a
+    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+
+def sky_replace(base: np.ndarray, sky_bgr: np.ndarray, mask_u8: np.ndarray, strength: float = 1.0, feather: float = 1.0, flip: bool = False) -> np.ndarray:
+    """Replace pixels weighted by mask with a sky plate; preserves foreground anti-aliasing through soft mask."""
+    h, w = base.shape[:2]
+    sky = sky_bgr[:, ::-1] if flip else sky_bgr
+    sky = resize_cover(sky, w, h)
+    m = mask_u8.astype(np.float32) / 255.0
+    if feather and feather > 0:
+        m = cv2.GaussianBlur(m, (0, 0), max(0.4, feather))
+    m = np.clip(m * float(np.clip(strength, 0, 1)), 0, 1)[..., None]
+    # gentle colour harmonisation: keep horizon sky near the scene's white balance
+    out = base.astype(np.float32) * (1 - m) + sky.astype(np.float32) * m
+    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+
+def apply_transform(im: np.ndarray, tr: dict | None) -> np.ndarray:
+    if not tr:
+        return im
+    h, w = im.shape[:2]
+    crop = tr.get("crop")
+    if crop and len(crop) == 4:
+        x, y, cw, ch = [float(v) for v in crop]
+        x0 = int(round(max(0.0, min(1.0, x)) * w)); y0 = int(round(max(0.0, min(1.0, y)) * h))
+        x1 = int(round(max(0.0, min(1.0, x + cw)) * w)); y1 = int(round(max(0.0, min(1.0, y + ch)) * h))
+        if x1 - x0 >= 8 and y1 - y0 >= 8:
+            im = im[y0:y1, x0:x1].copy()
+    rot = int(tr.get("rotate", 0)) % 360
+    if rot == 90:
+        im = cv2.rotate(im, cv2.ROTATE_90_CLOCKWISE)
+    elif rot == 180:
+        im = cv2.rotate(im, cv2.ROTATE_180)
+    elif rot == 270:
+        im = cv2.rotate(im, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if tr.get("flip_h"):
+        im = cv2.flip(im, 1)
+    if tr.get("flip_v"):
+        im = cv2.flip(im, 0)
+    return im
+
+
+def resolve_asset_path(asset: str | None, assets_dir: str, bundled_sky: bool = False) -> str | None:
+    if not asset:
+        return None
+    if asset.startswith("builtin:"):
+        return os.path.join(BUNDLED_SKIES, os.path.basename(asset.split(":", 1)[1]))
+    name = asset.split(":", 1)[1] if asset.startswith("asset:") else asset
+    name = os.path.basename(name)
+    return os.path.join(assets_dir, name)
+
+
+def render_document(doc: dict, assets_dir: str, masks_dir: str, max_dim: int | None = 1400) -> np.ndarray:
+    """Render the full non-destructive stack. Returns BGR uint8."""
+    base_path = resolve_asset_path(doc.get("base_asset"), assets_dir)
+    if not base_path or not os.path.exists(base_path):
+        raise FileNotFoundError("Base asset not found")
+    base_full = _bgr8(load_image_any(base_path))
+    H0, W0 = base_full.shape[:2]
+    canvas_w = int(doc.get("canvas", {}).get("width", W0))
+    canvas_h = int(doc.get("canvas", {}).get("height", H0))
+    # work at project native coordinates (or scaled preview)
+    scale = 1.0
+    if max_dim:
+        scale = min(1.0, float(max_dim) / float(max(canvas_w, canvas_h)))
+    W = max(8, int(round(canvas_w * scale))); H = max(8, int(round(canvas_h * scale)))
+    C = base_full if (W0 == W and H0 == H) else cv2.resize(base_full, (W, H), interpolation=cv2.INTER_AREA)
+
+    def load_mask(mask_id):
+        if not mask_id:
+            return None
+        p = os.path.join(masks_dir, os.path.basename(mask_id) + ".png")
+        if not os.path.exists(p):
+            return None
+        m = load_image_any(p)
+        if m.ndim == 3:
+            m = cv2.cvtColor(m, cv2.COLOR_BGR2GRAY)
+        if m.shape[1] != W or m.shape[0] != H:
+            m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
+        return m
+
+    for layer in doc.get("layers", []):
+        if not layer.get("visible", True):
+            continue
+        ltype = layer.get("type", "adjustment")
+        opacity = float(np.clip(layer.get("opacity", 1.0), 0, 1))
+        mask = load_mask(layer.get("mask"))
+        if ltype == "adjustment":
+            adj = layer.get("adjustments") or {}
+            ref_asset = layer.get("reference_asset")
+            if ref_asset:
+                rp = resolve_asset_path(ref_asset, assets_dir)
+                if rp and os.path.exists(rp):
+                    ref = _bgr8(load_image_any(rp))
+                    if max(ref.shape[:2]) > 900:
+                        s = 900.0 / max(ref.shape[:2]); ref = cv2.resize(ref, (int(ref.shape[1] * s), int(ref.shape[0] * s)), interpolation=cv2.INTER_AREA)
+                    adjusted = reference_match(C, ref, float(adj.get("reference_strength", 75.0)))
+                else:
+                    adjusted = C
+            else:
+                adjusted = apply_adjustments(C, adj)
+            C = blend_layer(C, adjusted, mask, opacity, layer.get("blend_mode", "normal"))
+        elif ltype == "sky":
+            sp = resolve_asset_path(layer.get("sky_asset"), assets_dir, bundled_sky=True)
+            if sp and os.path.exists(sp):
+                sky = _bgr8(load_image_any(sp))
+                m = mask if mask is not None else np.full((H, W), 255, np.uint8)
+                if opacity < 0.999:
+                    m = (m.astype(np.float32) * opacity).astype(np.uint8)
+                C2 = sky_replace(C, sky, m, float(layer.get("sky_strength", 100.0)) / 100.0,
+                                 float(layer.get("sky_feather", 1.2)) * max(1.0, max(H, W) / 1400.0), bool(layer.get("sky_flip", False)))
+                C = blend_layer(C, C2, None, 1.0, "normal") if layer.get("blend_mode", "normal") != "normal" else C2
+        elif ltype == "image":
+            ip = resolve_asset_path(layer.get("image_asset"), assets_dir)
+            if ip and os.path.exists(ip):
+                ov = load_image_any(ip)
+                if ov.ndim == 2:
+                    ov = cv2.cvtColor(ov, cv2.COLOR_GRAY2BGRA)
+                elif ov.shape[2] == 3:
+                    ov = cv2.cvtColor(ov, cv2.COLOR_BGR2BGRA)
+                ov = cv2.resize(ov, (W, H), interpolation=cv2.INTER_AREA) if ov.shape[:2] != (H, W) else ov
+                alpha = ov[:, :, 3].astype(np.float32) / 255.0
+                rgb = ov[:, :, :3]
+                # layer mask multiplies overlay alpha
+                if mask is not None:
+                    alpha *= mask.astype(np.float32) / 255.0
+                alpha *= opacity
+                a3 = alpha[..., None]
+                C = np.clip(C.astype(np.float32) * (1 - a3) + _blend(C, rgb, layer.get("blend_mode", "normal")).astype(np.float32) * a3 + 0.5, 0, 255).astype(np.uint8)
+        # unknown layer types are ignored gracefully
+
+    C = apply_transform(C, doc.get("transform"))
+    return C
+
+
+def histogram_data(bgr: np.ndarray, bins: int = 64) -> dict:
+    small = cv2.resize(bgr, (480, 480), interpolation=cv2.INTER_AREA) if max(bgr.shape[:2]) > 960 else bgr
+    rgb = small[:, :, ::-1]
+    hist = {}
+    for idx, ch in enumerate(("r", "g", "b")):
+        h = cv2.calcHist([rgb], [idx], None, [bins], [0, 256]).ravel()
+        hist[ch] = [int(round(float(v))) for v in h]
+    lab = cv2.cvtColor(small.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+    l = cv2.calcHist([lab[:, :, 0]], [0], None, [bins], [0, 100]).ravel()
+    hist["l"] = [int(round(float(v))) for v in l]
+    return hist
