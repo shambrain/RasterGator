@@ -1,6 +1,6 @@
 # RasterGator — progress & analysis dashboard
 
-_Last updated: 2026-12-18 · version 1.1.0 · branch `main`_
+_Last updated: 2026-12-19 · version 1.1.0 · branch `main`_
 
 This page is the single source of truth for **what exists today, how it is verified, what is still rough, and what comes next**. It is written so a reviewer, collaborator or future session can assess the project quickly and pick up work without re-reading the whole codebase.
 
@@ -21,7 +21,7 @@ This page is the single source of truth for **what exists today, how it is verif
 | Code size (approx.) | Backend Python 1.7k lines · native C++/CMake 0.8k · frontend JS/CSS/HTML 2.8k · tests 1.3k Python · docs 1k Markdown |
 | License | MIT for project code; third-party notices in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) |
 | Releases | `v1.1.0` release on GitHub (see Releases) |
-| Open backlog | 7 tracked issues across milestones **v1.2 — Speed & workflow** and **v2.0 — Formats & distribution** (section 6) |
+| Open backlog | 10 tracked issues across milestones **v1.2 — Speed & workflow** and **v2.0 — Formats & distribution** (section 6) |
 
 ## 2. Requirement traceability (original brief → status)
 
@@ -61,7 +61,8 @@ This page is the single source of truth for **what exists today, how it is verif
 |---|---|---|
 | 17 slider adjustments + tone curves | ✅ | `engine/adjust.py`; native C++ port with parity tests (non-grain mean diff ~0.2–0.3 levels) |
 | 8 Looks presets | ✅ | Set slider values only; swatches in UI |
-| Auto tone / auto WB | ✅ | Lab percentile hints / gray-world estimate; never edit the photo directly |
+| Auto tone / auto WB | ✅ | Lab percentile hints / gray-world estimate; returns slider hints only; not a scene-aware enhancement planner |
+| Calibrated one-click Auto Enhance | 🟡 Planned | Spec in [AUTO_ENHANCE_SPEC.md](AUTO_ENHANCE_SPEC.md); issue [#8](https://github.com/shambrain/RasterGator/issues/8). Not implemented in 1.1 |
 | Reference match | ✅ | CIELAB mean/std match with clamped contrast ratio, strength 0–100; Python only today (native kernel proposed in #1) |
 | Layer compositing / 9 blend modes | ✅ | Native `blend_layer` (incl. Lab luminosity/color); Python fallback |
 | Sky replacement | ✅ | Colour + top-connectivity + GrabCut; guard keeps blue foreground; feather/strength/flip; mask editable |
@@ -70,7 +71,7 @@ This page is the single source of truth for **what exists today, how it is verif
 | Brush masks | ✅ | Add/subtract, size, hardness, feather; each stroke stored as `brush_*.png` |
 | Retouch | ✅ | Telea inpainting on a copy; undo restores prior `base_asset` |
 | Transforms | ✅ | Rotate 90°, flip H/V, centre crop presets computed for rotated frames; applied to preview/original/histogram/export |
-| Mask-quality upgrades | ⬜ | Possible ONNX segmentation + better sky edge handling in v2.0 exploration (see #1/#6) |
+| Mask-quality upgrades | ⬜ | Possible ONNX segmentation + better sky edge handling in v2.0 exploration (see #1/#6); confidence/abstention and photographic quality suite tracked in #8/#9 |
 
 ### 3.3 Frontend / UX
 | Feature | Status | Notes |
@@ -143,6 +144,9 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 
 | # | Issue | Milestone | Area | Priority | Effort | Why it matters |
 |---:|---|---|---|---|---|---|
+| 8 | [Calibrated one-click Auto Enhance](https://github.com/shambrain/RasterGator/issues/8) · [spec](AUTO_ENHANCE_SPEC.md) | v1.2 | Image quality / workflow | P0 | L | Unifies exposure, confidence-gated WB, scene awareness, skin/detail protection and import-time enhancement without destructive edits |
+| 9 | [Photographic-fidelity regression corpus](https://github.com/shambrain/RasterGator/issues/9) | v1.2 | Quality / verification | P0 | M | Real photographic fixtures and 100% crop review are needed to prove that auto edits preserve faces, hands, texture and edges |
+| 10 | [Waveform, RGB parade & vectorscope](https://github.com/shambrain/RasterGator/issues/10) | v1.2 | Colour judgement | P2 | M | Adds spatial exposure and colour diagnostics beyond the current histogram |
 | 1 | [Move mask pipelines & reference matching into C++17](https://github.com/shambrain/RasterGator/issues/1) | v1.2 | Performance | P0 | M | `mask_sky` ~190–210 ms and reference match/Lab blends dominate the remaining latency; previews can feel slow on large photos |
 | 3 | [Persistent revision log & named snapshots](https://github.com/shambrain/RasterGator/issues/3) | v1.2 | Workflow / trust | P0 | M–L | Undo currently disappears on reload; photographers want versions and named snapshots |
 | 2 | [Export presets & batch export queue](https://github.com/shambrain/RasterGator/issues/2) | v1.2 | Workflow | P1 | M | Repeating export settings and processing several projects is a common real-world task |
@@ -156,6 +160,9 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 - **Model license:** YOLOv8n weights are AGPL-3.0. Fine for this open-source repo with notices, but a commercial/distributed installer (#5) should either comply or swap to a permissively licensed detector. Listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 - **Grain parity:** native grain uses `mt19937` and is statistically equivalent, not bit-identical to Python's NumPy noise. Documented and tested via low-pass parity.
 - **Mask quality heuristics:** sky mask can still miss very unusual skies; subject mask falls back to saliency when no preferred COCO class is present. Hand brushes and editable masks are the mitigation; ONNX segmentation is a candidate for v2.0.
+- **Auto correction is not scene-aware yet:** Auto tone uses global Lab percentiles and Auto WB uses a gray-world estimate. There is no confidence-gated neutral detection, import-time Auto Enhance, skin/detail protection or regionally coordinated correction yet; see #8.
+- **Photographic regression coverage:** current tests strongly cover synthetic algorithm/API behaviour, but do not yet prove natural output on a diverse real-photo corpus; see #9.
+- **Scopes:** the existing histogram does not show spatial luminance/channel distribution; waveform, RGB parade and vectorscope are proposed in #10.
 - **YOLOv8n @ 320 px:** small objects and synthetic art can be misclassified (e.g. sun/moon labeled “kite”); model input size trade-off is intentional for CPU speed.
 - **Single-user, single-process server:** localhost trust boundary; no auth, no multi-tab conflict detection (last write wins). Fine for local desktop use; do not expose on a LAN without a proxy.
 - **Native build optional:** if no compiler/CMake is present, launchers skip the build and the app runs the Python fallback. Compiled `.pyd/.so` and `native/build/` are not in git.
@@ -180,6 +187,8 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 3. **Native model licensing:** keep YOLOv8n with AGPL notices, buy enterprise, or replace with a permissive detector (e.g. YOLOX/YOLO11 depending on license at the time) — affects #5 and detection quality.
 4. **Segmentation upgrade:** is an additional ONNX subject/sky segmentation model worth ~10–30 MB and extra latency for noticeably better auto masks?
 5. **Revision history scope (#3):** full snapshots only (simpler, larger) vs JSON patches (smaller, more complex merge/replay).
+6. **Auto Enhance intent (#8):** Natural is the default; preserve-mood and preserve-detail protections stay on. The feature must abstain when evidence is weak rather than force a universal look.
+7. **Image-quality release gate (#9):** choose thresholds only after measuring the curated fixture corpus; do not invent SSIM/Delta-E thresholds without baseline evidence.
 
 ## 9. How this document stays current
 
