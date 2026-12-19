@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/shambrain/RasterGator?label=release&color=0b3dff)](https://github.com/shambrain/RasterGator/releases)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Native](https://img.shields.io/badge/native-C%2B17%20%C2%B7%20MSVC%20%2F%20CMake-6f42c1)](native/README.md)
-[![Tests](https://img.shields.io/badge/tests-93%20native%20%C2%B7%2065%20fallback%20%C2%B7%206%20E2E-2ea043)](#testing)
+[![Tests](https://img.shields.io/badge/tests-108%20native%20%C2%B7%2080%20fallback%20%C2%B7%206%20E2E-2ea043)](#testing)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **Calm, capable photo editing — local, private and non-destructive.**
@@ -21,7 +21,7 @@
 | Stack | Python 3.11 · FastAPI · NumPy / OpenCV / Pillow · **C++17 native kernels** (pybind11 + CMake + Visual Studio) · dependency-free ES-module SPA |
 | Storage & privacy | Local files only (`data/projects/<id>/project.json`, assets, masks, thumbnails). No accounts, cloud, telemetry or CDN |
 | Platforms | Windows (one-step launchers + Visual Studio native build), macOS, Linux; responsive desktop / tablet / phone UI |
-| Tests | **93** with native C++ core (1 skipped) · **65** pure-Python fallback (29 native tests skipped) · **6** optional Playwright flows · 28-fixture CC0 quality corpus |
+| Tests | **108** with native C++ core (1 skipped) · **80** pure-Python fallback (29 native tests skipped) · **6** optional Playwright flows · 28-fixture CC0 quality corpus |
 | License | MIT for project code · YOLOv8n model + dependencies noted in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 
 RasterGator 1.2 is a complete local-first photo editor with a deliberately simple, Fluent-inspired frontend and a real Python + C++17 image-processing backend. Layers, precise masks, sky replacement, colour-reference matching, retouching, calibrated one-click **Auto Enhance** and photographic **scopes** all run on your computer. No accounts, no subscriptions, no cloud, no telemetry.
@@ -241,7 +241,7 @@ scripts/make_skies.py               regenerates the synthetic sky plates
 scripts/make_quality_fixtures.py    regenerates 22 procedural quality scenes; verifies all 28 CC0 fixture hashes
 scripts/evaluate_quality_corpus.py  baseline metrics, before/after images, review sheets, 100% crops
 scripts/benchmark_native.py         Python reference vs C++17 micro-benchmark (incl. Auto Enhance/scopes)
-tests/                              pytest backend suite: 65 fallback / 93 with native core
+tests/                              pytest backend suite: 80 fallback / 108 with native core
 tests/fixtures/photo_quality/       28 CC0 fixtures + manifest (purpose, provenance, licence, SHA-256)
 tests/e2e/                          optional Playwright browser tests (6 flows)
 docs/AUTO_ENHANCE_SPEC.md           authoritative Auto Enhance product/engineering contract
@@ -272,14 +272,14 @@ requirements-dev.txt                + pytest, httpx, playwright
 ## Testing
 
 ```bash
-# Backend + API + quality + scopes suite (65 passed, 29 native tests skipped in fallback)
+# Backend + API + quality + scopes suite (80 passed, 29 native tests skipped in fallback)
 pip install -r requirements-dev.txt
 python -m pytest -q
 
 # Force pure-Python fallback explicitly
 # PowerShell: $env:RASTERGATOR_NATIVE="0"; python -m pytest -q
 
-# Build native kernels, then run everything including native parity (93 passed, 1 skipped)
+# Build native kernels, then run everything including native parity (108 passed, 1 skipped)
 .\native\build.ps1             # Windows
 ./native/build.sh              # macOS / Linux
 python -m pytest -q
