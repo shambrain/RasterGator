@@ -28,11 +28,16 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 
 
 def _free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    # Chrome refuses a set of historically unsafe TCP ports (including 2049); avoid them in E2E servers.
+    blocked = {2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 10080}
+    for _ in range(20):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        if port not in blocked:
+            return port
+    raise RuntimeError("Could not allocate a browser-safe local port")
 
 
 @pytest.fixture(scope="module")
@@ -664,3 +669,227 @@ def test_scopes_card_modal_and_mobile(browser, server):
         assert not merrors, merrors
     finally:
         mctx.close()
+
+class _LiveServer:
+    """Restartable local backend used by the persistent-history restart scenario."""
+    def __init__(self, data_dir):
+        self.data_dir = data_dir
+        self.proc = None
+        self.base = None
+
+    def start(self):
+        port = _free_port()
+        env = dict(os.environ, RASTERGATOR_DATA=self.data_dir, PYTHONIOENCODING="utf-8")
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "rastergator.app:app", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        self.base = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError("Server exited early:\n" + (self.proc.stdout.read() if self.proc.stdout else ""))
+            try:
+                with urllib.request.urlopen(self.base + "/api/health", timeout=2) as r:
+                    if r.status == 200:
+                        return self.base
+            except Exception:
+                time.sleep(0.25)
+        self.stop()
+        raise RuntimeError("Server did not become healthy in time")
+
+    def stop(self):
+        if self.proc is None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=8)
+        except Exception:
+            self.proc.kill()
+        self.proc = None
+
+
+def _open_history(page):
+    page.keyboard.press("Control+k")
+    page.wait_for_selector("#palette:not(.hidden)")
+    page.locator("#palette-input").fill("open revision history")
+    page.wait_for_timeout(160)
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#modal-root:not(.hidden) .history-modal")
+    page.wait_for_function("() => window.RasterGator.getHistory() && window.RasterGator.getSnapshots() && !window.RasterGator.getUi().historyLoading")
+
+
+def _create_snapshot(page, name):
+    page.locator('.history-modal [data-action="snapshot-create"]').click()
+    page.wait_for_selector("#modal-root:not(.hidden) .snapshot-dialog #snapshot-name-input")
+    page.locator("#snapshot-name-input").fill(name)
+    page.locator("#snapshot-save").click()
+    page.wait_for_selector("#modal-root:not(.hidden) .history-modal")
+    page.wait_for_function("(n) => (window.RasterGator.getSnapshots()?.snapshots || []).some(s => s.name === n)", arg=name)
+
+
+def _open_tab_ui(page, tab, mobile):
+    page.locator(f'.rail-btn[data-tab="{tab}"]').click()
+    page.wait_for_timeout(260 if mobile else 60)
+
+
+def _close_history(page):
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
+
+
+@pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
+def test_persistent_history_snapshot_restore_undo_redo_and_backend_restart(browser, mobile):
+    data_dir = tempfile.mkdtemp(prefix="rg-history-e2e-")
+    live = _LiveServer(data_dir)
+    server = live.start()
+    width, height = (390, 844) if mobile else (1440, 900)
+    ctx, page, errors = _new_page(browser, width, height, mobile=mobile, scale=2 if mobile else 1)
+    try:
+        page.goto(server, wait_until="networkidle")
+        # 1) Import photograph (preference ON applies Auto Enhance once, one revision)
+        page.set_input_files("#file-import", _fixture_path("syn_cool_cast_neutral_wall.jpg"))
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s && s.layers.some(l => l.id === 'auto_enhance') && s.auto_enhance; }")
+        page.wait_for_function("() => window.RasterGator.getUi().previewBitmap")
+        _wait_saved(page)
+        pid = page.evaluate("() => window.RasterGator.getState().id")
+        # 2) Auto Enhance is present from import; run it once explicitly through the toolbar to cover the server mutation.
+        page.locator("#btn-auto-enhance").click()
+        page.wait_for_function("() => window.RasterGator.getUi().aeBusy === false && window.RasterGator.getState().auto_enhance")
+        _wait_saved(page)
+        # 3) Change exposure on the Base Grade (grouped slider input + change)
+        _open_tab_ui(page, "layers", mobile)
+        page.locator('#left-panel .layer-row[data-layer-row="base"] .layer-main').click()
+        _open_tab_ui(page, "adjust", mobile)
+        _set_range(page, '#left-panel input[data-adj="exposure"]', 0.35)
+        page.wait_for_function("() => Math.abs(window.RasterGator.getState().layers.find(l => l.id === 'base').adjustments.exposure - 0.35) < 1e-6")
+        _wait_saved(page)
+        # Grouped slider autosaves (multiple input events with autosaves in between) coalesce into one revision.
+        hist_before_drag = page.evaluate("(id) => window.RasterGator.api('/api/projects/' + id + '/history?limit=200').then(h => h.total)", pid)
+        contrast = page.locator('#left-panel input[data-adj="contrast"]')
+        for v in (5, 10, 15):
+            contrast.evaluate("(el, v) => { el.value = String(v); el.dispatchEvent(new Event('input', {bubbles:true})); }", v)
+            page.wait_for_timeout(140)
+        contrast.evaluate("(el) => el.dispatchEvent(new Event('change', {bubbles:true}))")
+        page.wait_for_function("() => window.RasterGator.getState().layers.find(l => l.id === 'base').adjustments.contrast === 15")
+        _wait_saved(page)
+        hist_after_drag = page.evaluate("(id) => window.RasterGator.api('/api/projects/' + id + '/history?limit=200').then(h => h.total)", pid)
+        assert hist_after_drag == hist_before_drag + 1, (hist_before_drag, hist_after_drag)
+        # 4) Add a sky mask to the base layer
+        _open_tab_ui(page, "masks", mobile)
+        page.locator('.mask-btn[data-kind="sky"]').click()
+        page.wait_for_function("() => (window.RasterGator.getState().layers.find(l => l.id === 'base').mask || '').startsWith('sky_')")
+        _wait_saved(page)
+        before_snapshot = page.evaluate("() => { const s = window.RasterGator.getState(); return { layers: s.layers.map(l => l.id), order: s.layers.map(l => l.name), mask: s.layers.find(l => l.id === 'base').mask, maskIds: s.layers.map(l => l.mask).filter(Boolean), exposure: s.layers.find(l => l.id === 'base').adjustments.exposure, head: s._history?.head_revision_id }; }")
+        # 5) Create named snapshot "Before sky" via an accessible dialog
+        # Ctrl+K exposes all persistent-history commands.
+        page.keyboard.press("Control+k")
+        page.wait_for_selector("#palette:not(.hidden)")
+        for query, expected in (("create named snapshot", "Create Named Snapshot"), ("restore previous revision", "Restore Previous Revision")):
+            page.locator("#palette-input").fill(query)
+            page.wait_for_timeout(140)
+            assert expected in page.locator(".palette-item").first.inner_text()
+        page.keyboard.press("Escape")
+        _open_history(page)
+        _create_snapshot(page, "Before sky")
+        _close_history(page)
+        # 6) Add a sky layer
+        _open_tab_ui(page, "sky", mobile)
+        page.locator('.sky-card[data-sky="builtin:golden_calm.jpg"]').click()
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s && s.layers.some(l => l.type === 'sky' && l.sky_asset === 'builtin:golden_calm.jpg'); }")
+        _wait_saved(page)
+        # 7) Change layer opacity on the new sky layer
+        _open_tab_ui(page, "layers", mobile)
+        _set_range(page, '#left-panel input[data-prop="opacity"]', 65)
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); const l = s.layers.find(x => x.type === 'sky'); return l && Math.abs(l.opacity - 0.65) < 0.011; }")
+        _wait_saved(page)
+        # 8) Explicit save (Ctrl+S) then wait
+        page.keyboard.press("Control+s")
+        _wait_saved(page)
+        # 9) Reload the browser application
+        page.reload(wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && window.RasterGator.getState() && window.RasterGator.getUi().previewBitmap")
+        assert page.evaluate("() => window.RasterGator.getState().layers.some(l => l.type === 'sky')")
+        # 10) Open project history
+        _open_history(page)
+        assert page.locator(".history-modal .history-row").count() >= 4
+        if mobile:
+            mb = page.locator(".history-modal").bounding_box()
+            assert mb["x"] >= 0 and mb["x"] + mb["width"] <= 390 + 1 and mb["y"] >= 0
+            assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+        # 11) Restore the "Before sky" named snapshot through explicit confirmation
+        row = page.locator(".snapshot-row", has_text="Before sky")
+        assert row.count() == 1
+        row.locator('[data-action="snapshot-restore"]').click()
+        page.wait_for_selector("#modal-root:not(.hidden) #restore-confirm")
+        page.locator("#restore-confirm").click()
+        page.wait_for_function("() => window.RasterGator.getState().layers.length === 2 && !window.RasterGator.getState().layers.some(l => l.type === 'sky')")
+        page.wait_for_selector("#modal-root:not(.hidden) .history-modal")
+        page.wait_for_function("() => !window.RasterGator.getUi().historyBusy && window.RasterGator.getHistory()")
+        _wait_saved(page)
+        # 12) Verify restored editable state: layers, order, mask, exposure
+        restored = page.evaluate("() => { const s = window.RasterGator.getState(); return { layers: s.layers.map(l => l.id), names: s.layers.map(l => l.name), mask: s.layers.find(l => l.id === 'base').mask, maskIds: s.layers.map(l => l.mask).filter(Boolean), exposure: s.layers.find(l => l.id === 'base').adjustments.exposure }; }")
+        assert restored["layers"] == before_snapshot["layers"]
+        assert restored["names"] == before_snapshot["order"]
+        assert restored["mask"] == before_snapshot["mask"] and restored["maskIds"] == before_snapshot["maskIds"]
+        assert abs(restored["exposure"] - before_snapshot["exposure"]) < 1e-6
+        assert page.evaluate("() => window.RasterGator.getHistory().revisions[0].operation") == "snapshot_restore"
+        # 13) Undo restoration recovers the pre-restoration sky state
+        _close_history(page)
+        page.keyboard.press("Control+z")
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s.layers.some(l => l.type === 'sky'); }")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().layers.find(l => l.type === 'sky').opacity") == 0.65
+        # 14) Redo restoration removes the sky again
+        page.keyboard.press("Control+Shift+z")
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return !s.layers.some(l => l.type === 'sky'); }")
+        _wait_saved(page)
+        # 15) Create another snapshot, 16) rename it, 17) delete it
+        _open_history(page)
+        _create_snapshot(page, "Delivery candidate")
+        page.locator(".snapshot-row", has_text="Delivery candidate").locator('[data-action="snapshot-rename"]').click()
+        page.wait_for_selector("#modal-root:not(.hidden) .snapshot-dialog #snapshot-name-input")
+        page.locator("#snapshot-name-input").fill("Client approved")
+        page.locator("#snapshot-save").click()
+        page.wait_for_selector("#modal-root:not(.hidden) .history-modal")
+        page.wait_for_function("() => (window.RasterGator.getSnapshots()?.snapshots || []).some(s => s.name === 'Client approved')")
+        page.locator(".snapshot-row", has_text="Client approved").locator('[data-action="snapshot-delete"]').click()
+        page.wait_for_selector("#modal-root:not(.hidden) #snapshot-delete-confirm")
+        page.locator("#snapshot-delete-confirm").click()
+        page.wait_for_selector("#modal-root:not(.hidden) .history-modal")
+        page.wait_for_function("() => !(window.RasterGator.getSnapshots()?.snapshots || []).some(s => s.name === 'Client approved')")
+        _close_history(page)
+        _wait_saved(page)
+        # 18) Restart the backend process and reload the app from the same local data directory
+        live.stop()
+        server2 = live.start()
+        page.goto(f"{server2}/#p/{pid}", wait_until="networkidle")
+        page.wait_for_function("(id) => window.RasterGator && window.RasterGator.getState() && window.RasterGator.getState().id === id && window.RasterGator.getUi().previewBitmap", arg=pid)
+        # 19) Remaining history is valid after the backend restart
+        _open_history(page)
+        hist = page.evaluate("() => window.RasterGator.getHistory()")
+        snaps = page.evaluate("() => window.RasterGator.getSnapshots()")
+        assert hist["total"] >= 5 and hist["head_revision_id"]
+        assert hist["recovery"]["degraded"] is False, hist["recovery"]
+        names = [s["name"] for s in snaps["snapshots"]]
+        assert "Before sky" in names and "Client approved" not in names and "Delivery candidate" not in names
+        # Inspect the current revision detail through the UI (no silent project change on selection)
+        head_before = page.evaluate("() => window.RasterGator.getState()._history.head_revision_id")
+        page.locator(".history-row .history-main").first.click()
+        page.wait_for_selector(".history-detail")
+        assert page.evaluate("() => window.RasterGator.getState()._history.head_revision_id") == head_before
+        # Restore the remaining snapshot still works after restart.
+        page.locator(".snapshot-row", has_text="Before sky").locator('[data-action="snapshot-restore"]').click()
+        page.wait_for_selector("#modal-root:not(.hidden) #restore-confirm")
+        page.locator("#restore-confirm").click()
+        page.wait_for_function("() => !window.RasterGator.getState().layers.some(l => l.type === 'sky')")
+        page.wait_for_selector("#modal-root:not(.hidden) .history-modal")
+        page.wait_for_function("() => !window.RasterGator.getUi().historyBusy && window.RasterGator.getHistory()")
+        _close_history(page)
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().layers.map(l => l.id)") == before_snapshot["layers"]
+        _wait_saved(page)
+        assert not errors, errors
+    finally:
+        live.stop()
+        ctx.close()
