@@ -165,10 +165,22 @@ class ProjectStore:
         doc["name"] = _safe_name(doc.get("name", "Untitled"))
         pdir = self.project_dir(doc["id"])
         os.makedirs(pdir, exist_ok=True)
-        tmp = self.json_path(doc["id"]) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(doc, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, self.json_path(doc["id"]))
+        tmp = f"{self.json_path(doc['id'])}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(doc, f, ensure_ascii=False, separators=(",", ":"))
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, self.json_path(doc["id"]))
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
         if refresh:
             self.refresh_thumb(doc)
         return doc

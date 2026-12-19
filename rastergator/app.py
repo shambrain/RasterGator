@@ -25,10 +25,16 @@ from .engine import scopes as scopes_engine
 from .engine.vision import detect_objects
 from .enhance_service import (AnalysisCache, analyze_original, apply_plan_to_document, apply_white_balance_pick,
                               find_auto_layer, reconcile_metadata_after_put, remove_auto_from_document, source_hash)
+from .history import (HistoryConflictError, HistoryError, HistoryManager, HistoryNotFoundError, HistoryQuotaError,
+                      HistorySchemaError, HistoryUnavailableError, HistoryValidationError, MissingDependencyError,
+                      normalize_operation)
 from .native_engine import native_status
 from .models import (AutoEnhancePlan, AutoMaskRequest, AutoRequest, BrushRequest, DemoCreate, EnhanceAnalyzeRequest,
                      EnhanceAnalyzeResponse, EnhanceApplyRequest, EnhanceApplyResponse, EnhanceRemoveResponse,
-                     EnhanceWbPickRequest, EnhanceWbPickResponse, RetouchRequest, ScopesResponse, SkyRequest, StateUpdate, new_id)
+                     EnhanceWbPickRequest, EnhanceWbPickResponse, HistoryDetailResponse, HistoryListResponse,
+                     HistoryRestoreRequest, HistoryRestoreResponse, RetouchRequest, ScopesResponse, SkyRequest,
+                     SnapshotCreateRequest, SnapshotCreateResponse, SnapshotDeleteResponse, SnapshotListResponse,
+                     SnapshotRenameRequest, SnapshotRenameResponse, SnapshotRestoreRequest, StateUpdate, new_id)
 from .store import DEMO_PATH, MAX_UPLOAD_BYTES, PKG_DIR, STATIC_DIR, ProjectStore
 
 REPO_ROOT = os.path.dirname(PKG_DIR)
@@ -153,9 +159,16 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     store = ProjectStore(data_dir or os.environ.get("RASTERGATOR_DATA") or os.path.join(REPO_ROOT, "data"))
     cache = RenderCache()
     analysis_cache = AnalysisCache()
+    history = HistoryManager(store)
     app.state.store = store
     app.state.cache = cache
     app.state.analysis_cache = analysis_cache
+    app.state.history = history
+    # Startup recovery is best-effort: a degraded history must never prevent the current project from opening.
+    try:
+        history.recover_all()
+    except Exception as exc:  # pragma: no cover - defensive startup guard
+        app.state.history_startup_error = str(exc)
 
     if os.path.isdir(os.path.join(STATIC_DIR, "assets")):
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -167,6 +180,61 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     @app.exception_handler(FileNotFoundError)
     async def _not_found(request: Request, exc: FileNotFoundError):
         return JSONResponse(status_code=404, content={"detail": "Not found"})
+
+    @app.exception_handler(HistoryValidationError)
+    async def _history_validation(request: Request, exc: HistoryValidationError):
+        return JSONResponse(status_code=422, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(HistoryNotFoundError)
+    async def _history_not_found(request: Request, exc: HistoryNotFoundError):
+        return JSONResponse(status_code=404, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(HistoryConflictError)
+    async def _history_conflict(request: Request, exc: HistoryConflictError):
+        return JSONResponse(status_code=409, content={"detail": {
+            "code": exc.code, "message": str(exc), "current_head_revision_id": exc.current_head,
+            "expected_head_revision_id": exc.expected_head,
+        }})
+
+    @app.exception_handler(MissingDependencyError)
+    async def _history_missing(request: Request, exc: MissingDependencyError):
+        return JSONResponse(status_code=409, content={"detail": {
+            "code": exc.code, "message": str(exc), "missing_assets": exc.assets, "missing_masks": exc.masks,
+        }})
+
+    @app.exception_handler(HistoryQuotaError)
+    async def _history_quota(request: Request, exc: HistoryQuotaError):
+        return JSONResponse(status_code=409, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(HistoryUnavailableError)
+    async def _history_unavailable(request: Request, exc: HistoryUnavailableError):
+        return JSONResponse(status_code=409, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(HistorySchemaError)
+    async def _history_schema(request: Request, exc: HistorySchemaError):
+        return JSONResponse(status_code=409, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(HistoryError)
+    async def _history_error(request: Request, exc: HistoryError):
+        return JSONResponse(status_code=500, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    def _expected_head(request: Request | None, body_value: str | None = None) -> str | None:
+        if body_value:
+            return body_value
+        if request is not None:
+            raw = (request.headers.get("x-rastergator-expected-head") or "").strip()
+            if raw:
+                return raw
+        return None
+
+    def _operation_id(request: Request | None, body_value: str | None = None) -> str | None:
+        if body_value:
+            return body_value
+        if request is not None:
+            raw = (request.headers.get("x-rastergator-operation-id") or "").strip()
+            if raw:
+                return raw
+        return None
 
     # ------------------------------------------------------------------ pages / meta
     @app.get("/", include_in_schema=False)
@@ -223,19 +291,28 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     def create_project(file: UploadFile = File(...), name: Optional[str] = Form(default=None)):
         data = _read_upload(file)
         doc = store.create_from_bytes(data, file.filename or "photo", name)
-        return doc
+        return history.initialize_new(doc)
 
     @app.post("/api/projects/demo", status_code=201)
     def create_demo(body: DemoCreate | None = None):
         doc = store.create_demo((body.name if body else "RasterGator Demo Valley"))
-        return doc
+        return history.initialize_new(doc)
 
     @app.get("/api/projects/{pid}")
     def get_project(pid: str):
-        return store.get(pid)
+        doc = store.get(pid)
+        try:
+            doc, _index = history.ensure_initialized(pid, doc)
+        except HistorySchemaError:
+            raise
+        except Exception:
+            # A degraded history must never make the project itself unopenable.
+            pass
+        return doc
 
     @app.put("/api/projects/{pid}")
-    def update_project(pid: str, body: StateUpdate):
+    def update_project(pid: str, body: StateUpdate, request: Request):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         # Never trust arbitrary asset names from the client
         if body.base_asset:
@@ -269,9 +346,15 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             doc["base_asset"] = body.base_asset
         reconcile_metadata_after_put(doc, auto_was_explicit=("auto_enhance" in body.model_fields_set),
                                      body_meta=(copy.deepcopy(body.auto_enhance) if body.auto_enhance is not None else None))
-        store.save(doc)
+        op = normalize_operation(body.operation or request.headers.get("x-rastergator-operation") or "adjustment")
+        result = history.commit_state(
+            pid, doc, operation=op, label=body.label,
+            operation_id=_operation_id(request, body.operation_id),
+            expected_head_revision_id=_expected_head(request, body.expected_head_revision_id),
+            finalize=bool(body.finalize),
+        )
         cache.clear()
-        return doc
+        return result["project"]
 
     @app.delete("/api/projects/{pid}")
     def delete_project(pid: str):
@@ -373,7 +456,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         }
 
     @app.post("/api/projects/{pid}/enhance/apply", response_model=EnhanceApplyResponse)
-    def enhance_apply(pid: str, body: EnhanceApplyRequest):
+    def enhance_apply(pid: str, body: EnhanceApplyRequest, request: Request):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         current_hash = source_hash(store, pid, doc)
         if body.engine_version != ae_engine.ENGINE_VERSION:
@@ -405,7 +489,12 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         plan = AutoEnhancePlan.model_validate(plan_dict)
         changed_doc, changed = apply_plan_to_document(doc, res["analysis"], plan.model_dump(), res["analysis_id"], current_hash)
         if changed:
-            store.save(changed_doc)
+            had_auto = find_auto_layer(doc)[0] is not None
+            changed_doc = history.commit_state(
+                pid, changed_doc, operation="auto_enhance",
+                label="Auto Enhance updated" if had_auto else "Auto Enhance applied",
+                expected_head_revision_id=_expected_head(request),
+            )["project"]
             cache.clear()
         return {
             "project": changed_doc, "changed": bool(changed), "layer_id": ae_engine.AUTO_LAYER_ID,
@@ -414,19 +503,24 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         }
 
     @app.delete("/api/projects/{pid}/enhance", response_model=EnhanceRemoveResponse)
-    def enhance_remove(pid: str):
+    def enhance_remove(pid: str, request: Request):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         idx, layer = find_auto_layer(doc)
         if idx is None and not isinstance(doc.get("auto_enhance"), dict):
             return {"project": doc, "removed": False, "changed": False}
         changed_doc, removed = remove_auto_from_document(doc)
         if removed:
-            store.save(changed_doc)
+            changed_doc = history.commit_state(
+                pid, changed_doc, operation="auto_enhance", label="Auto Enhance removed",
+                expected_head_revision_id=_expected_head(request),
+            )["project"]
             cache.clear()
         return {"project": changed_doc, "removed": bool(removed), "changed": bool(removed)}
 
     @app.post("/api/projects/{pid}/enhance/wb-pick", response_model=EnhanceWbPickResponse)
-    def enhance_wb_pick(pid: str, body: EnhanceWbPickRequest):
+    def enhance_wb_pick(pid: str, body: EnhanceWbPickRequest, request: Request):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         result = apply_white_balance_pick(
             store, pid, doc, x=body.x, y=body.y, radius=body.radius, layer_id=body.layer_id,
@@ -434,9 +528,56 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         )
         changed = bool(result.pop("changed", False))
         if changed:
-            store.save(doc)
+            doc = history.commit_state(
+                pid, doc, operation="white_balance_pick", label="White balance picked",
+                expected_head_revision_id=_expected_head(request),
+            )["project"]
             cache.clear()
         return {**result, "project": doc}
+
+    # ------------------------------------------------------------------ persistent history / named snapshots (v1.3, issue #3)
+    @app.get("/api/projects/{pid}/history", response_model=HistoryListResponse)
+    def list_project_history(pid: str, limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0)):
+        return history.list_history(pid, limit=limit, offset=offset)
+
+    @app.get("/api/projects/{pid}/history/{revision_id}", response_model=HistoryDetailResponse)
+    def project_history_detail(pid: str, revision_id: str):
+        return history.get_revision(pid, revision_id)
+
+    @app.post("/api/projects/{pid}/history/{revision_id}/restore", response_model=HistoryRestoreResponse)
+    def restore_project_revision(pid: str, revision_id: str, request: Request, body: HistoryRestoreRequest | None = None):
+        body = body or HistoryRestoreRequest()
+        result = history.restore_revision(
+            pid, revision_id, expected_head_revision_id=_expected_head(request, body.expected_head_revision_id),
+            label=body.label)
+        cache.clear()
+        return result
+
+    @app.get("/api/projects/{pid}/snapshots", response_model=SnapshotListResponse)
+    def list_project_snapshots(pid: str):
+        return history.list_snapshots(pid)
+
+    @app.post("/api/projects/{pid}/snapshots", response_model=SnapshotCreateResponse, status_code=201)
+    def create_project_snapshot(pid: str, body: SnapshotCreateRequest, request: Request):
+        return history.create_snapshot(pid, body.name,
+                                       expected_head_revision_id=_expected_head(request, body.expected_head_revision_id))
+
+    @app.patch("/api/projects/{pid}/snapshots/{snapshot_id}", response_model=SnapshotRenameResponse)
+    def rename_project_snapshot(pid: str, snapshot_id: str, body: SnapshotRenameRequest):
+        return history.rename_snapshot(pid, snapshot_id, body.name)
+
+    @app.post("/api/projects/{pid}/snapshots/{snapshot_id}/restore", response_model=HistoryRestoreResponse)
+    def restore_project_snapshot(pid: str, snapshot_id: str, request: Request, body: SnapshotRestoreRequest | None = None):
+        body = body or SnapshotRestoreRequest()
+        result = history.restore_snapshot(
+            pid, snapshot_id, expected_head_revision_id=_expected_head(request, body.expected_head_revision_id),
+            label=body.label)
+        cache.clear()
+        return result
+
+    @app.delete("/api/projects/{pid}/snapshots/{snapshot_id}", response_model=SnapshotDeleteResponse)
+    def delete_project_snapshot(pid: str, snapshot_id: str):
+        return history.delete_snapshot(pid, snapshot_id)
 
     # ------------------------------------------------------------------ photographic scopes (v1.2, issue #10)
     @app.get("/api/projects/{pid}/scopes", response_model=ScopesResponse)
@@ -530,7 +671,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         return {"detections": dets, "width": im.shape[1], "height": im.shape[0]}
 
     @app.post("/api/projects/{pid}/mask/auto")
-    def auto_mask(pid: str, body: AutoMaskRequest):
+    def auto_mask(pid: str, body: AutoMaskRequest, request: Request):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         layer = _find_layer(doc, body.layer_id)
         base = _base_bgr(store, doc)
@@ -559,12 +701,16 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         doc["ai"]["last_auto_mask"] = {"kind": body.kind, "mask_id": mask_id}
         if boxes:
             doc["ai"]["detections"] = boxes
-        store.save(doc)
+        doc = history.commit_state(
+            pid, doc, operation="mask_create", label=f"{body.kind.capitalize()} mask created",
+            expected_head_revision_id=_expected_head(request),
+        )["project"]
         cache.clear()
         return {"project": doc, "mask_id": mask_id, "mask_url": f"/api/projects/{pid}/masks/{mask_id}", "covers": round(float((m > 127).mean()), 4), "boxes": boxes}
 
     @app.post("/api/projects/{pid}/mask/brush")
-    def brush_mask(pid: str, body: BrushRequest):
+    def brush_mask(pid: str, body: BrushRequest, request: Request):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         layer = _find_layer(doc, body.layer_id)
         W, H = doc["canvas"]["width"], doc["canvas"]["height"]
@@ -580,7 +726,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         new_id = store.save_mask(pid, m, prefix="brush")
         layer["mask"] = new_id
         doc["selected_layer"] = layer["id"]
-        store.save(doc)
+        doc = history.commit_state(
+            pid, doc, operation="mask_edit", label="Mask painted",
+            expected_head_revision_id=_expected_head(request),
+        )["project"]
         cache.clear()
         return {"project": doc, "mask_id": new_id, "mask_url": f"/api/projects/{pid}/masks/{new_id}"}
 
@@ -593,7 +742,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         return FileResponse(p, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/projects/{pid}/retouch")
-    def retouch(pid: str, body: RetouchRequest):
+    def retouch(pid: str, body: RetouchRequest, request: Request):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         if not body.strokes:
             raise HTTPException(400, "No retouch strokes supplied")
@@ -614,7 +764,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         cv2.imwrite(os.path.join(store.assets_dir(pid), aid), healed, [cv2.IMWRITE_PNG_COMPRESSION, 4])
         doc["base_asset"] = f"asset:{aid}"
         doc["retouched"] = True
-        store.save(doc)
+        doc = history.commit_state(
+            pid, doc, operation="retouch", label="Retouch applied",
+            expected_head_revision_id=_expected_head(request),
+        )["project"]
         cache.clear()
         return {"project": doc, "base_asset": doc["base_asset"]}
 
@@ -630,12 +783,11 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         }
         doc["layers"].append(layer)
         doc["selected_layer"] = layer["id"]
-        store.save(doc)
-        cache.clear()
         return doc, mask_id
 
     @app.post("/api/projects/{pid}/sky")
-    def add_sky(pid: str, body: SkyRequest):
+    def add_sky(pid: str, body: SkyRequest, request: Request):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         asset = body.sky_asset
         if asset.startswith("builtin:"):
@@ -645,21 +797,34 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         if not p or not os.path.exists(p):
             raise HTTPException(400, "Sky asset not found")
         doc, mid = _add_sky_layer(pid, doc, asset, body.strength, body.feather, body.flip, body.name)
+        doc = history.commit_state(
+            pid, doc, operation="sky_replace", label="Sky replacement added",
+            expected_head_revision_id=_expected_head(request),
+        )["project"]
+        cache.clear()
         return {"project": doc, "mask_id": mid, "mask_url": f"/api/projects/{pid}/masks/{mid}"}
 
     @app.post("/api/projects/{pid}/sky/upload")
     def upload_sky(pid: str, file: UploadFile = File(...), strength: float = Form(default=100.0),
-                   feather: float = Form(default=1.5), flip: bool = Form(default=False), name: Optional[str] = Form(default=None)):
+                   feather: float = Form(default=1.5), flip: bool = Form(default=False), name: Optional[str] = Form(default=None),
+                   request: Request = None):
+        history.recover_if_needed(pid)
         store.get(pid)
         data = _read_upload(file)
         asset = store.add_asset_bytes(pid, data, prefix="sky", ext="jpg", max_side=2400)
         doc = store.get(pid)
         doc, mid = _add_sky_layer(pid, doc, asset, strength, feather, flip, name or "Custom Sky")
+        doc = history.commit_state(
+            pid, doc, operation="sky_replace", label="Sky replacement added",
+            expected_head_revision_id=_expected_head(request),
+        )["project"]
+        cache.clear()
         return {"project": doc, "mask_id": mid, "mask_url": f"/api/projects/{pid}/masks/{mid}"}
 
     # ------------------------------------------------------------------ reference / overlay
     @app.post("/api/projects/{pid}/reference")
-    def add_reference(pid: str, file: UploadFile = File(...), name: Optional[str] = Form(default=None)):
+    def add_reference(pid: str, file: UploadFile = File(...), name: Optional[str] = Form(default=None), request: Request = None):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         data = _read_upload(file)
         asset = store.add_asset_bytes(pid, data, prefix="ref", ext="jpg", max_side=1200)
@@ -670,12 +835,16 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         }
         doc["layers"].append(layer)
         doc["selected_layer"] = layer["id"]
-        store.save(doc)
+        doc = history.commit_state(
+            pid, doc, operation="reference_match", label="Colour reference added",
+            expected_head_revision_id=_expected_head(request),
+        )["project"]
         cache.clear()
         return doc
 
     @app.post("/api/projects/{pid}/overlay")
-    def add_overlay(pid: str, file: UploadFile = File(...), name: Optional[str] = Form(default=None)):
+    def add_overlay(pid: str, file: UploadFile = File(...), name: Optional[str] = Form(default=None), request: Request = None):
+        history.recover_if_needed(pid)
         doc = store.get(pid)
         data = _read_upload(file)
         ext = "png" if (file.filename or "").lower().endswith(".png") else ("webp" if (file.filename or "").lower().endswith(".webp") else "png")
@@ -686,7 +855,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         }
         doc["layers"].append(layer)
         doc["selected_layer"] = layer["id"]
-        store.save(doc)
+        doc = history.commit_state(
+            pid, doc, operation="overlay_add", label="Overlay added",
+            expected_head_revision_id=_expected_head(request),
+        )["project"]
         cache.clear()
         return doc
 
