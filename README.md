@@ -11,6 +11,8 @@
 
 > **Project dashboard:** [docs/PROGRESS.md](docs/PROGRESS.md) — feature status, verified metrics, limitations, roadmap and open issues.
 >
+> **Next image-quality milestone:** [calibrated one-click Auto Enhance](docs/AUTO_ENHANCE_SPEC.md) is planned, not shipped in 1.1 — [implementation #8](https://github.com/shambrain/RasterGator/issues/8) · [photo-fidelity suite #9](https://github.com/shambrain/RasterGator/issues/9) · [professional scopes #10](https://github.com/shambrain/RasterGator/issues/10).
+>
 > **Changes:** [CHANGELOG.md](CHANGELOG.md) · **Releases:** [v1.1.0](https://github.com/shambrain/RasterGator/releases) · **Issues:** [backlog](https://github.com/shambrain/RasterGator/issues)
 
 | App info | |
@@ -62,7 +64,7 @@ The hot pixel kernels now also ship as a native **C++17 extension built with Vis
 - **Non-destructive layers** — Base Grade plus any number of adjustment layers, sky replacement layers, image overlays and colour-reference layers. Each has visibility, opacity, 9 blend modes, masks, drag/reorder, duplicate and delete.
 - **17 real adjustments** — exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, vibrance, saturation, clarity, dehaze, sharpen, noise reduction, fade, vignette and grain, plus 6 tone curves. Every slider is applied on the server (C++17 native or NumPy/OpenCV fallback); nothing is a CSS filter.
 - **8 Looks** — Clean Original, Daylight Pop, Soft Portrait, Golden Hour, Film Fade, Forest Calm, Mono Contrast, Night Neon. Presets only set sliders, so you can keep refining.
-- **Auto tone & auto white balance** — analyse the current photo locally and suggest slider values; never baked in.
+- **Auto tone & auto white balance** — analyse the current photo locally and suggest slider values; never baked in. A unified confidence-calibrated, one-click Auto Enhance workflow (including optional auto-on-import) is planned for 1.2; see [the specification](docs/AUTO_ENHANCE_SPEC.md) and [issue #8](https://github.com/shambrain/RasterGator/issues/8).
 - **Masks**
   - **Auto selection:** Subject, Sky, Background, Skin, Faces (Haar cascades) and Objects.
   - **Real object detection:** YOLOv8n ONNX via OpenCV DNN, on device. Click a detected box or chip to turn it into a GrabCut object mask.
