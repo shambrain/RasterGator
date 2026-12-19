@@ -8,6 +8,9 @@ import numpy as np
 from .vision import detect_objects, saliency_map
 
 
+_GRABCUT_SEED = 20261218
+
+
 def _ell(k):
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(1, k | 1), max(1, k | 1)))
 
@@ -81,6 +84,7 @@ def mask_sky(img_bgr: np.ndarray, feather: float = 2.0) -> np.ndarray:
         gc[sure_bg] = cv2.GC_BGD
         if (gc == cv2.GC_FGD).sum() > 50 and (gc == cv2.GC_BGD).sum() > 50:
             bgm = np.zeros((1, 65), np.float64); fgm = np.zeros((1, 65), np.float64)
+            cv2.setRNGSeed(_GRABCUT_SEED)
             cv2.grabCut(im, gc, None, bgm, fgm, 2, cv2.GC_INIT_WITH_MASK)
             labels = (gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD)
             # Let GrabCut refine edges only near the colour-connected candidate region; this stops it from
@@ -103,6 +107,7 @@ def _grabcut_box(im: np.ndarray, box: tuple[int, int, int, int], iters: int = 5)
     mask = np.zeros((h, w), np.uint8)
     bgm = np.zeros((1, 65), np.float64); fgm = np.zeros((1, 65), np.float64)
     try:
+        cv2.setRNGSeed(_GRABCUT_SEED)
         cv2.grabCut(im, mask, (x, y, bw, bh), bgm, fgm, iters, cv2.GC_INIT_WITH_RECT)
         m = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
     except Exception:

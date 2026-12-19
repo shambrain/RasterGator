@@ -169,3 +169,10 @@ This section distinguishes community anecdotes and feature requests from technic
 8. **Colour-managed/high-bit-depth pipeline (#6):** RAW, 16-bit/float processing and embedded ICC profiles remain a major serious-photography gap, not something Auto Enhance should claim to solve before that work lands.
 
 These opportunities are product priorities inferred from the sources and the existing RasterGator architecture; community posts do not establish the prevalence of each request.
+
+### 8.4 What shipped in v1.2 and how it was validated (2026-12-19)
+
+- **#8 Auto Enhance** shipped as a confidence-gated one-layer plan: bright unclipped neutral candidates replace grey-world WB, mixed lighting and deliberate warm/cool/night/neon looks abstain, exposure is lift-only with scene-aware targets and per-channel headroom caps, skin/face protection uses global caps/abstention rather than cut-out masks, and clarity/dehaze/sharpen/denoise stay at 0. The UI exposes Amount, Natural/Balanced/Vivid, Preserve scene mood, Protect faces & skin, locked Preserve texture & detail, Re-analyse, Remove, Show analysis, Pick neutral and ON-by-default auto-enhance on new imports with failure retry. Measured baseline, thresholds and limits: [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).
+- **#9 corpus** contains 28 CC0 fixtures (22 procedural + 6 real Wikimedia Commons photographs) with attribution/checksums and native-pixel 100% crops of eyes/lashes, pores/beard, profile, hand/rings/fur, fabric text, sign text, leaf veins and mountain branches.
+- **#10 scopes** add luma waveform, RGB parade and Cb/Cr vectorscope from the current render or labelled masks/auto regions, explicit 8-bit sRGB labels, render-hash caching and no universal skin-tone target line.
+- **Not claimed:** RAW/ICC/16-bit accuracy (#6), universal correctness across all cameras, or regional portrait relighting; those remain follow-ups noted in the benchmark doc and backlog.

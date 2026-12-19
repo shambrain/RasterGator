@@ -20,7 +20,9 @@ import numpy as np
 
 from rastergator import native_engine
 from rastergator.engine import adjust as A
+from rastergator.engine import auto_enhance as AE
 from rastergator.engine import pipeline as P
+from rastergator.engine import scopes as SC
 from rastergator.store import ProjectStore
 
 DAYLIGHT = {
@@ -94,10 +96,43 @@ def main() -> None:
             row[2] = f"{t_nat:.1f}  ({t_py / t_nat:.1f}x)"
         rows.append(row)
 
-    print(f"{'Kernel / pipeline':42s} {'Python ms':>12s}  {'Native ms':>18s}")
-    print("-" * 78)
+    # ---- v1.2 Auto Enhance + scopes profiling ------------------------------------------------
+    # Source analysis is deliberately kept in validated NumPy/OpenCV (not ported to C++): it is cached per
+    # source hash + engine version and its steps are heuristics that must stay easy to audit/calibrate.
+    report = AE.analyze_source(base)
+    plan = AE.build_enhancement_plan(report)
+    t_an = bench(lambda: AE.analyze_source(base), warmup=0, repeat=3)
+    rows.append(["Auto Enhance analyze (1600x1067)", f"{t_an:.1f}", "— (audited Python/OpenCV)"])
+    t_pl = bench(lambda: AE.build_enhancement_plan(report), warmup=1, repeat=20)
+    rows.append(["Auto Enhance plan (17 sliders + audit)", f"{t_pl:.2f}", "—"])
+
+    def auto_plan_with_native(enabled):
+        saved = A.native_module
+        if not enabled:
+            A.native_module = None
+        try:
+            return AE.apply_enhancement_plan(base, plan)
+        finally:
+            A.native_module = saved
+
+    t_py = bench(lambda: auto_plan_with_native(False), warmup=0, repeat=3)
+    row = ["Auto Enhance apply plan (1600x1067)", f"{t_py:.1f}", "—"]
+    if native_engine.is_available():
+        t_nat = bench(lambda: auto_plan_with_native(True), warmup=0, repeat=5)
+        row[2] = f"{t_nat:.1f}  ({t_py / t_nat:.1f}x)"
+    rows.append(row)
+
+    preview720 = cv2.resize(base, (720, int(round(base.shape[0] * 720 / base.shape[1]))), interpolation=cv2.INTER_AREA)
+    proxy1024 = cv2.resize(base, (1024, int(round(base.shape[0] * 1024 / base.shape[1]))), interpolation=cv2.INTER_AREA)
+    t_scopes = bench(lambda: SC.compute_scopes(preview720), warmup=1, repeat=5)
+    rows.append(["Scopes waveform+parade+vectorscope @720", f"{t_scopes:.1f}", "— (NumPy/OpenCV)"])
+    t_proxy = bench(lambda: AE.analyze_source(proxy1024), warmup=1, repeat=4)
+    rows.append(["Auto Enhance analyze proxy @1024", f"{t_proxy:.1f}", "— (cached per source hash)"])
+
+    print(f"{'Kernel / pipeline':46s} {'Python ms':>12s}  {'Native ms':>22s}")
+    print("-" * 84)
     for name, py, nat in rows:
-        print(f"{name:42s} {py:>12s}  {nat:>18s}")
+        print(f"{name:46s} {py:>12s}  {nat:>22s}")
     if not native_engine.is_available():
         print("\nNative module not built; nothing to compare. Build it with native/build.ps1 (Visual Studio) or native/build.sh.")
 

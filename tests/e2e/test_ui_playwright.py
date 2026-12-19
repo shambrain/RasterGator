@@ -366,3 +366,301 @@ def test_mobile_layout_and_drawer(browser, server):
         assert not errors, errors
     finally:
         ctx.close()
+
+
+def _fixture_path(name: str) -> str:
+    return os.path.join(ROOT, "tests", "fixtures", "photo_quality", name)
+
+
+def _wait_scope(page, region=None, timeout=30000):
+    pred = "() => { const u = window.RasterGator.getUi(); const d = u.scopesData; return !!d && !u.scopesLoading" + (f" && d.region.key === {json.dumps(region)}" if region else "") + "; }"
+    page.wait_for_function(pred, timeout=timeout)
+
+
+def test_auto_enhance_full_flow_desktop(browser, server):
+    ctx, page, errors = _new_page(browser, 1440, 900)
+    try:
+        page.goto(server, wait_until="networkidle")
+        # Import new photo -> preference ON by default runs Auto Enhance once as one undoable layer
+        page.set_input_files("#file-import", _fixture_path("syn_cool_cast_neutral_wall.jpg"))
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s && s.layers.length === 2 && s.layers[1].id === 'auto_enhance' && s.auto_enhance; }")
+        page.wait_for_function("() => window.RasterGator.getUi().previewBitmap")
+        _wait_saved(page)
+        pid = page.evaluate("() => window.RasterGator.getState().id")
+        st = page.evaluate("() => { const s = window.RasterGator.getState(); const l = s.layers.find(x => x.id === 'auto_enhance'); return { ids: s.layers.map(x => x.id), temp: l.adjustments.temperature, tint: l.adjustments.tint, clarity: l.adjustments.clarity, sharpen: l.adjustments.sharpen, noise: l.adjustments.noise_reduction, dehaze: l.adjustments.dehaze, exposure: l.adjustments.exposure, amount: s.auto_enhance.amount, engine: s.auto_enhance.engine_version, summary: s.auto_enhance.summary, space: s.auto_enhance.source_space }; }")
+        assert st["ids"] == ["base", "auto_enhance"]
+        assert st["temp"] > 10 and st["clarity"] == 0 and st["sharpen"] == 0 and st["noise"] == 0 and st["dehaze"] == 0 and st["exposure"] == 0
+        assert st["amount"] == 100 and st["engine"] and st["summary"] and "8-bit sRGB" in st["space"]
+        assert page.locator("#btn-auto-enhance").is_visible() and page.locator("#btn-auto-enhance").is_enabled()
+        assert "applied" in page.locator("#ae-card").inner_text().lower() and "8-bit sRGB" in page.locator("#ae-card").inner_text()
+        # inline status card in the Adjust tab also has enabled controls
+        inline_btn = page.locator('#left-panel .ae-inline [data-action="ae-reanalyse"]')
+        assert inline_btn.is_visible() and inline_btn.is_enabled()
+        # one Ctrl+Z removes the whole enhancement; redo restores layer + metadata
+        page.locator("#stage").click(position={"x": 20, "y": 20})
+        page.keyboard.press("Control+z")
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s.layers.length === 1 && !s.auto_enhance; }")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().layers[0].id") == "base"
+        page.keyboard.press("Control+Shift+z")
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s.layers.length === 2 && s.layers[1].id === 'auto_enhance' && !!s.auto_enhance; }")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().auto_enhance.amount") == 100
+        # persisted metadata after undo/redo round-trip
+        srv = page.evaluate("(id) => window.RasterGator.api('/api/projects/' + id)", pid)
+        assert [l["id"] for l in srv["layers"]] == ["base", "auto_enhance"] and srv["auto_enhance"]["amount"] == 100
+
+        # Unsaved base-layer edit made immediately before a server Auto Enhance action is flushed, not overwritten.
+        page.click('.rail-btn[data-tab="layers"]')
+        page.click('#left-panel .layer-row[data-layer-row="base"] .layer-main')
+        page.click('.rail-btn[data-tab="adjust"]')
+        page.locator('#left-panel input[data-adj="contrast"]').evaluate(
+            "(el) => { el.value = '9'; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }")
+        page.click("#btn-auto-enhance")
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return window.RasterGator.getUi().aeBusy === false && s.layers[0].adjustments.contrast === 9 && s.layers.length === 2 && s.layers[1].id === 'auto_enhance' && !!s.auto_enhance; }")
+        _wait_saved(page)
+        flushed = page.evaluate("(id) => window.RasterGator.api('/api/projects/' + id)", pid)
+        assert flushed["layers"][0]["adjustments"]["contrast"] == 9 and [l["id"] for l in flushed["layers"]] == ["base", "auto_enhance"]
+
+        # Amount 50% re-plans toward neutral, never stacking a layer
+        full_temp = st["temp"]
+        _set_range(page, '#ae-card input[data-ae="amount"]', 50)
+        page.wait_for_function("() => window.RasterGator.getState().auto_enhance?.amount === 50 && window.RasterGator.getState().layers.length === 2")
+        _wait_saved(page)
+        page.wait_for_timeout(350)
+        half = page.evaluate("() => { const s = window.RasterGator.getState(); return { temp: s.layers.find(l => l.id === 'auto_enhance').adjustments.temperature, temp2: s.layers.find(l => l.id === 'auto_enhance').adjustments.temperature, n: s.layers.length, manual: s.auto_enhance.manual_edited }; }")
+        assert half["n"] == 2 and abs(half["temp"] - full_temp * 0.5) <= 1.5 and half["manual"] is False
+
+        # Intent Balanced re-plans the single layer and records the preference
+        page.click('#ae-card [data-action="ae-intent"][data-intent="balanced"]')
+        page.wait_for_function("() => window.RasterGator.getState().auto_enhance?.intent === 'balanced'")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().layers.length") == 2
+        # Toggle Preserve scene mood off; value persists and layer count stays one auto layer
+        box = page.locator('#ae-card input[data-ae-check="preserve_mood"]')
+        box.uncheck()
+        page.wait_for_function("() => window.RasterGator.getState().auto_enhance?.preferences?.preserve_mood === false")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().layers.length") == 2
+
+        # Pick neutral: stage click refines white balance on the auto layer and records manual edit
+        temp_before_pick = page.evaluate("() => window.RasterGator.getState().layers.find(l => l.id === 'auto_enhance').adjustments.temperature")
+        page.click('#ae-card [data-action="ae-wb-pick"]')
+        page.wait_for_function("() => window.RasterGator.getUi().aePick === true && document.getElementById('stage').classList.contains('picking')")
+        box = page.locator("#stage").bounding_box()
+        page.mouse.click(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+        page.wait_for_function("() => (window.RasterGator.getState().auto_enhance?.wb_picks || []).length >= 1")
+        _wait_saved(page)
+        picked = page.evaluate("() => { const s = window.RasterGator.getState(); return { temp: s.layers.find(l => l.id === 'auto_enhance').adjustments.temperature, manual: s.auto_enhance.manual_edited, n: s.layers.length, pick: s.auto_enhance.wb_picks[0] }; }")
+        assert picked["n"] == 2 and picked["manual"] is True and picked["temp"] != temp_before_pick
+        assert "edited" in page.locator("#ae-card").inner_text().lower()
+
+        # Show analysis modal: 18 decisions, confidence, protections and source-space labels
+        page.click('#ae-card [data-action="ae-analysis"]')
+        page.wait_for_selector("#modal-root:not(.hidden) .ae-analysis-modal")
+        modal_text = page.locator(".ae-analysis-modal").inner_text()
+        assert "Auto Enhance analysis" in modal_text and "8-bit sRGB" in modal_text and "Protections" in modal_text
+        assert page.locator(".ae-analysis-modal .ae-decisions tbody tr").count() == 18
+        assert page.locator(".ae-analysis-modal .ae-dec-status").count() == 18
+        page.keyboard.press("Escape")
+        assert page.locator("#modal-root").is_hidden()
+
+        # Re-analyse replaces the same layer and clears manual flags
+        page.click('#ae-card [data-action="ae-reanalyse"]')
+        page.wait_for_function("() => window.RasterGator.getState().auto_enhance?.manual_edited === false && !(window.RasterGator.getState().auto_enhance?.wb_picks || []).length")
+        _wait_saved(page)
+        after_re = page.evaluate("() => { const s = window.RasterGator.getState(); return { n: s.layers.length, amount: s.auto_enhance.amount, intent: s.auto_enhance.intent, mood: s.auto_enhance.preferences.preserve_mood }; }")
+        assert after_re == {"n": 2, "amount": 50.0, "intent": "balanced", "mood": False}
+
+        # Remove deletes only the auto layer; undo restores it; toolbar one-click brings it back
+        page.click('#ae-card [data-action="ae-remove"]')
+        page.wait_for_function("() => window.RasterGator.getState().layers.length === 1 && !window.RasterGator.getState().auto_enhance")
+        _wait_saved(page)
+        page.locator("#stage").click(position={"x": 18, "y": 18})
+        page.keyboard.press("Control+z")
+        page.wait_for_function("() => window.RasterGator.getState().layers.some(l => l.id === 'auto_enhance') && !!window.RasterGator.getState().auto_enhance")
+        _wait_saved(page)
+        page.click('#ae-card [data-action="ae-remove"]')
+        page.wait_for_function("() => window.RasterGator.getState().layers.length === 1 && !window.RasterGator.getState().auto_enhance")
+        _wait_saved(page)
+        page.click("#btn-auto-enhance")
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s.layers.length === 2 && s.layers[1].id === 'auto_enhance' && !!s.auto_enhance; }")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().layers.length") == 2
+
+        # Preference ON by default: disable it from Preferences, then a new import stays untouched
+        page.click("#btn-prefs")
+        page.wait_for_selector("#pop-prefs:not(.hidden)")
+        assert page.locator("#pref-auto-import").is_checked()
+        assert "Auto-enhance newly opened photos" in page.locator("#pop-prefs").inner_text()
+        page.locator("#pref-auto-import").uncheck()
+        page.keyboard.press("Escape")
+        page.set_input_files("#file-import", _fixture_path("syn_already_good_daylight.jpg"))
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s && s.layers.length === 1 && s.layers[0].id === 'base' && !s.auto_enhance; }")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().layers.length") == 1
+        # Preference off persists across reload and still leaves the reopened photo untouched
+        page.reload(wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && window.RasterGator.getState() && window.RasterGator.getUi().previewBitmap")
+        page.wait_for_function("() => window.RasterGator.getState().layers.length === 1 && !window.RasterGator.getState().auto_enhance")
+        page.click("#btn-prefs")
+        page.wait_for_selector("#pop-prefs:not(.hidden)")
+        assert not page.locator("#pref-auto-import").is_checked(), "auto-enhance-on-import preference must persist as OFF across reload"
+        page.keyboard.press("Escape")
+        # demo never auto-enhances either
+        page.click("#brand-home")
+        page.wait_for_function("() => window.RasterGator.getUi().tab === 'adjust'")
+        assert not errors, errors
+    finally:
+        ctx.close()
+
+
+def test_auto_enhance_import_failure_leaves_clean_project_and_offers_retry(browser, server):
+    ctx, page, errors = _new_page(browser, 1440, 900)
+    try:
+        state = {"failed": False}
+        def handler(route):
+            if not state["failed"]:
+                state["failed"] = True
+                route.fulfill(status=500, content_type="application/json", body='{"detail":"simulated analysis failure"}')
+            else:
+                route.continue_()
+        page.route("**/enhance/analyze", handler)
+        page.goto(server, wait_until="networkidle")
+        page.set_input_files("#file-import", _fixture_path("syn_already_good_daylight.jpg"))
+        page.wait_for_function("() => window.RasterGator.getState() && window.RasterGator.getState().layers.length === 1")
+        page.wait_for_selector(".toast.error .toast-act")
+        assert "unchanged" in page.locator(".toast.error").inner_text().lower()
+        _wait_saved(page)
+        failed = page.evaluate("() => { const s = window.RasterGator.getState(); return { layers: s.layers.map(l => l.id), hasMeta: !!s.auto_enhance }; }")
+        assert failed == {"layers": ["base"], "hasMeta": False}
+        srv = page.evaluate("(id) => window.RasterGator.api('/api/projects/' + id)", page.evaluate("() => window.RasterGator.getState().id"))
+        assert [l["id"] for l in srv["layers"]] == ["base"] and "auto_enhance" not in srv
+        # click Retry in the toast -> same project receives Auto Enhance, no partial state, one layer
+        page.locator(".toast.error .toast-act").click()
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return s.layers.length === 2 && s.layers[1].id === 'auto_enhance' && !!s.auto_enhance; }")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState().layers[0].adjustments.contrast") == 0
+        real_errors = [e for e in errors if "simulated analysis failure" not in e and "500 (Internal Server Error)" not in e]
+        assert not real_errors, real_errors
+    finally:
+        ctx.close()
+
+
+def test_scopes_card_modal_and_mobile(browser, server):
+    ctx, page, errors = _new_page(browser, 1440, 900)
+    try:
+        page.goto(server, wait_until="networkidle")
+        page.click("#empty-demo")
+        page.wait_for_function("() => window.RasterGator.getState() && window.RasterGator.getUi().previewBitmap")
+        _wait_saved(page)
+        _wait_scope(page, "image")
+        assert page.locator("#scopes-card").is_visible()
+        card_txt = page.locator("#scopes-card").inner_text().lower()
+        assert "scopes" in card_txt and "8-bit srgb" in card_txt and "no universal skin-tone target line" in card_txt
+        data = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert data["region"]["kind"] == "image" and "8-bit sRGB" in data["source_space"]
+        assert data["waveform"]["rows"] == len(data["waveform"]["data"]) and "skin_tone_line" not in data["vectorscope"]
+        # switch scope types and ensure each renders non-empty pixels onto the canvas
+        for kind in ("parade", "vectorscope", "waveform"):
+            page.click(f'#scopes-card [data-action="scope-type"][data-scope="{kind}"]')
+            page.wait_for_function("(k) => window.RasterGator.getUi().scopeType === k", arg=kind)
+            nonbg = page.evaluate("() => { const c = document.getElementById('scope-canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) { if (Math.abs(d[i] - 11) > 8 || Math.abs(d[i + 1] - 16) > 8 || Math.abs(d[i + 2] - 32) > 8) n++; } return n; }")
+            assert nonbg > 200, (kind, nonbg)
+        # add an editable sky mask, then sample only that region for scopes
+        page.click('.rail-btn[data-tab="masks"]')
+        page.click('.mask-btn[data-kind="sky"]')
+        page.wait_for_function("() => (window.RasterGator.getState().layers[0].mask || '').startsWith('sky_')")
+        _wait_saved(page)
+        mask_id = page.evaluate("() => window.RasterGator.getState().layers[0].mask")
+        page.select_option('#scopes-card select[data-scope-region]', f"mask:{mask_id}")
+        _wait_scope(page, f"mask:{mask_id}")
+        md = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert md["region"]["kind"] == "mask" and md["region"]["label"] == "Mask · Base Grade"
+        assert 0 < md["region"]["coverage"] < 0.95 and "Mask · Base Grade" in page.locator("#scopes-card").inner_text()
+        # Full-image vs regional scope data are distinct and labelled
+        assert md["sample_count"] < data["sample_count"] and md["stats"]["mean_rgb"] != data["stats"]["mean_rgb"]
+        # Transformed-mask workflow through the real UI: rotate 90° + flip horizontally in Adjust.
+        # The sky mask must follow the transformed rendered image, so regional sample count/colour/luma stay invariant.
+        page.click('.rail-btn[data-tab="adjust"]')
+        page.click('#left-panel [data-action="rotate"]')
+        reg_key = f"mask:{mask_id}"
+        page.wait_for_function(
+            "(k) => { const u = window.RasterGator.getUi(); const d = u.scopesData; return window.RasterGator.getState().transform.rotate === 90 && d && d.region.key === k && d.image.width === 480 && d.image.height === 720 && !u.scopesLoading; }",
+            arg=reg_key)
+        _wait_saved(page)
+        rot = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert (rot["image"]["width"], rot["image"]["height"]) == (480, 720)
+        assert rot["region"]["label"] == "Mask · Base Grade"
+        assert abs(rot["region"]["coverage"] - md["region"]["coverage"]) < 0.003
+        assert abs(rot["sample_count"] - md["sample_count"]) <= max(12, int(0.01 * md["sample_count"]))
+        for a, b in zip(rot["stats"]["mean_rgb"], md["stats"]["mean_rgb"]):
+            assert abs(a - b) < 0.8, ("rotated mask region changed colour", md["stats"]["mean_rgb"], rot["stats"]["mean_rgb"])
+        assert abs(rot["stats"]["luma"]["mean"] - md["stats"]["luma"]["mean"]) < 0.8
+        page.evaluate("() => { window.__wfBeforeFlip = JSON.stringify(window.RasterGator.getUi().scopesData.waveform.data); }")
+        page.click('#left-panel [data-action="flip-h"]')
+        page.wait_for_function(
+            "(k) => { const u = window.RasterGator.getUi(); const d = u.scopesData; return window.RasterGator.getState().transform.flip_h === true && d && d.region.key === k && !u.scopesLoading && JSON.stringify(d.waveform.data) !== window.__wfBeforeFlip; }",
+            arg=reg_key)
+        _wait_saved(page)
+        flipped = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert flipped["region"]["label"] == "Mask · Base Grade"
+        assert abs(flipped["sample_count"] - rot["sample_count"]) <= max(12, int(0.01 * rot["sample_count"]))
+        for a, b in zip(flipped["stats"]["mean_rgb"], rot["stats"]["mean_rgb"]):
+            assert abs(a - b) < 0.8, ("flipped mask region changed colour", rot["stats"]["mean_rgb"], flipped["stats"]["mean_rgb"])
+        # Full-image scopes after transform are re-sampled for the new 480x720 render (not stale pre-transform data)
+        page.select_option('#scopes-card select[data-scope-region]', "image")
+        page.wait_for_function(
+            "() => { const u = window.RasterGator.getUi(); const d = u.scopesData; return !u.scopesLoading && d && d.region.key === 'image' && d.image.width === 480 && d.image.height === 720; }")
+        full_t = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert full_t["region"]["label"] == "Whole image" and full_t["sample_count"] > md["sample_count"]
+        assert full_t["waveform"]["data"] != data["waveform"]["data"]
+        # auto region sampling is labelled
+        page.select_option('#scopes-card select[data-scope-region]', "auto:subject")
+        _wait_scope(page, "auto:subject")
+        ad = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert ad["region"]["kind"] == "auto_region" and ad["region"]["label"] == "Auto region · Subject" and ad["sample_count"] > 0
+        # modal is accessible from the card and fits viewport
+        page.click('#scopes-card [data-action="scope-open"]')
+        page.wait_for_selector("#modal-root:not(.hidden) .scope-modal #scope-modal-canvas")
+        page.wait_for_timeout(250)
+        mb = page.locator(".scope-modal").bounding_box()
+        assert mb["x"] >= 0 and mb["x"] + mb["width"] <= 1440 + 1 and mb["y"] >= 0
+        assert "no universal skin-tone target line" in page.locator(".scope-modal").inner_text().lower()
+        page.keyboard.press("Escape")
+        assert page.locator("#modal-root").is_hidden()
+        # palette opens the scopes modal too (also the mobile entry point)
+        page.keyboard.press("Control+k")
+        page.keyboard.type("show scopes")
+        page.wait_for_timeout(150)
+        page.keyboard.press("Enter")
+        page.wait_for_selector("#modal-root:not(.hidden) .scope-modal #scope-modal-canvas")
+        page.keyboard.press("Escape")
+        assert not errors, errors
+    finally:
+        ctx.close()
+
+    # narrow/mobile: modal fits and import auto-enhance is still reachable from the visible toolbar
+    mctx, mpage, merrors = _new_page(browser, 390, 844, mobile=True, scale=2)
+    try:
+        mpage.goto(server, wait_until="networkidle")
+        mpage.set_input_files("#file-import", _fixture_path("syn_cool_cast_neutral_wall.jpg"))
+        mpage.wait_for_function("() => { const s = window.RasterGator.getState(); return s && s.layers.some(l => l.id === 'auto_enhance') && s.auto_enhance; }")
+        mpage.wait_for_function("() => document.querySelector('#save-state')?.dataset.state === 'saved'")
+        assert mpage.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+        assert mpage.locator("#btn-auto-enhance").is_visible()
+        # palette command opens scopes modal on mobile and it fits the screen
+        mpage.tap("#btn-palette")
+        mpage.wait_for_selector("#palette:not(.hidden)")
+        mpage.locator("#palette-input").fill("scopes")
+        mpage.wait_for_timeout(160)
+        mpage.locator(".palette-item").first.tap()
+        mpage.wait_for_selector("#modal-root:not(.hidden) .scope-modal #scope-modal-canvas")
+        mpage.wait_for_function("() => window.RasterGator.getUi().scopesData && !window.RasterGator.getUi().scopesLoading")
+        mbox = mpage.locator(".scope-modal").bounding_box()
+        assert mbox["x"] >= 0 and mbox["x"] + mbox["width"] <= 390 + 1 and mbox["y"] >= 0
+        assert mpage.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+        mpage.keyboard.press("Escape")
+        assert not merrors, merrors
+    finally:
+        mctx.close()
