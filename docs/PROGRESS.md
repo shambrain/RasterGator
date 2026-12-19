@@ -270,3 +270,12 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 - Keep RAW, 16-bit/float, ICC/wide-gamut and HDR as a separately gated format-pipeline project.
 
 **Reference:** [AI restoration and pixel-tools research](AI_RESTORATION_RESEARCH.md).
+
+
+### Research documentation change record
+
+- Research branch: research/v1.4-ai-restoration-roadmap.
+- Documentation PR: [#13](https://github.com/shambrain/RasterGator/pull/13), open and stacked on the v1.3 history branch while PR #12 remains open.
+- Research document commit: acdc117c85677f0bcba9c6bc094db07012a4751d.
+- Progress addendum commit: cce916a136371de3de2b3879917b81ab66c71af4.
+- PR #13 CI run 50508359478 was in progress at the last status check; do not claim it is green until the run concludes.
