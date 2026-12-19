@@ -373,3 +373,73 @@ def test_white_balance_picker_corrects_neutral_sample_and_overwrites_safely(clie
     assert client.get(f"/api/projects/{sat['id']}").json()["layers"] == snap["layers"]
     bad_coords = client.post(f"/api/projects/{sat['id']}/enhance/wb-pick", json={"x": 1.4, "y": 0.5})
     assert bad_coords.status_code == 422
+
+
+def test_analysis_cache_invalidates_on_engine_version_and_restores(client, monkeypatch):
+    doc = _upload(client, _neutral_interior_bytes(), "versioned.png"); pid = doc["id"]
+    a1 = client.post(f"/api/projects/{pid}/enhance/analyze", json={}).json()
+    a2 = client.post(f"/api/projects/{pid}/enhance/analyze", json={}).json()
+    assert a2["cached"] is True and a2["analysis_id"] == a1["analysis_id"]
+    original_version = AE.ENGINE_VERSION
+    monkeypatch.setattr(AE, "ENGINE_VERSION", "9.9.9-test")
+    a3 = client.post(f"/api/projects/{pid}/enhance/analyze", json={}).json()
+    assert a3["engine_version"] == "9.9.9-test" and a3["analysis"]["engine_version"] == "9.9.9-test"
+    assert a3["cached"] is False and a3["analysis_id"] != a1["analysis_id"], "engine-version bump must not reuse cached analysis"
+    a4 = client.post(f"/api/projects/{pid}/enhance/analyze", json={}).json()
+    assert a4["cached"] is True and a4["analysis_id"] == a3["analysis_id"]
+    monkeypatch.setattr(AE, "ENGINE_VERSION", original_version)
+    a5 = client.post(f"/api/projects/{pid}/enhance/analyze", json={}).json()
+    assert a5["engine_version"] == original_version and a5["cached"] is True and a5["analysis_id"] == a1["analysis_id"]
+    # Old engine version cannot be applied against the restored engine
+    stale = client.post(f"/api/projects/{pid}/enhance/apply", json={
+        "source_hash": a3["source_hash"], "engine_version": "9.9.9-test", "analysis_id": a3["analysis_id"]})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_engine_version"
+
+
+def _two_tone_neutral_bytes():
+    """Left half cool neutral surface, right half warm neutral surface (for picker coordinate tests)."""
+    h, w = 200, 320
+    rgb = np.zeros((h, w, 3), np.uint8)
+    rgb[:, : w // 2] = (168, 186, 206)   # cool neutral block
+    rgb[:, w // 2:] = (212, 190, 166)    # warm neutral block
+    return _png(rgb)
+
+
+def test_white_balance_picker_samples_transformed_render_coordinates(client):
+    doc = _upload(client, _two_tone_neutral_bytes(), "two_tone.png"); pid = doc["id"]
+    cool = [168 / 255.0, 186 / 255.0, 206 / 255.0]
+    warm = [212 / 255.0, 190 / 255.0, 166 / 255.0]
+    def pick(x, y=0.5):
+        r = client.post(f"/api/projects/{pid}/enhance/wb-pick", json={"x": x, "y": y, "radius": 0.06, "apply": False})
+        assert r.status_code == 200, r.text
+        out = r.json()
+        assert out["applied"] is False and out["layer_id"] == "base"
+        return out["sample"]["rgb_mean"]
+    left = pick(0.2); right = pick(0.8)
+    for got, want in zip(left, cool): assert abs(got - want) < 0.012, (got, want)
+    for got, want in zip(right, warm): assert abs(got - want) < 0.012, (got, want)
+    # Horizontal flip swaps the visible halves; normalized picker coordinates must follow the transformed render.
+    cur = client.get(f"/api/projects/{pid}").json()
+    cur["transform"] = {"rotate": 0, "flip_h": True, "flip_v": False, "crop": None}
+    r = client.put(f"/api/projects/{pid}", json={
+        "name": cur["name"], "layers": cur["layers"], "selected_layer": cur.get("selected_layer"),
+        "transform": cur["transform"], "base_asset": cur.get("base_asset")})
+    assert r.status_code == 200, r.text
+    left_flipped = pick(0.2); right_flipped = pick(0.8)
+    for got, want in zip(left_flipped, warm): assert abs(got - want) < 0.012, (got, want)
+    for got, want in zip(right_flipped, cool): assert abs(got - want) < 0.012, (got, want)
+    # Crop + 90-degree rotation: top-left quarter after rotation is the original bottom-left? Verify via rendered patch directly.
+    cur = client.get(f"/api/projects/{pid}").json()
+    cur["transform"] = {"rotate": 90, "flip_h": False, "flip_v": False, "crop": [0.0, 0.0, 1.0, 0.5]}
+    r = client.put(f"/api/projects/{pid}", json={
+        "name": cur["name"], "layers": cur["layers"], "selected_layer": cur.get("selected_layer"),
+        "transform": cur["transform"], "base_asset": cur.get("base_asset")})
+    assert r.status_code == 200, r.text
+    from rastergator.engine import pipeline
+    rendered = pipeline.render_document(client.get(f"/api/projects/{pid}").json(), client.app.state.store.assets_dir(pid), client.app.state.store.masks_dir(pid), max_dim=1400)
+    for x in (0.25, 0.75):
+        cx = int(round(x * (rendered.shape[1] - 1))); cy = int(round(0.5 * (rendered.shape[0] - 1)))
+        rp = int(round(0.06 * min(rendered.shape[:2])))
+        patch = rendered[max(0, cy - rp):cy + rp + 1, max(0, cx - rp):cx + rp + 1][:, :, ::-1].astype(np.float32).mean(axis=(0, 1)) / 255.0
+        got = pick(x)
+        for a, b in zip(got, patch): assert abs(a - float(b)) < 0.015, (x, got, patch.tolist())

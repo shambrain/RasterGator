@@ -295,11 +295,15 @@ async function runSync() {
 }
 async function flushSync() {
   if (!state) return;
-  if (pendingSync) {
-    clearTimeout(syncTimer); syncTimer = null;
-    await runSync();
-  } else if (syncPromise) {
-    await syncPromise;
+  // Drain both an in-flight save and any edits queued while that save (or its preview refresh) was running.
+  for (let i = 0; i < 20; i++) {
+    if (syncPromise) { await syncPromise; continue; }
+    if (pendingSync) {
+      clearTimeout(syncTimer); syncTimer = null;
+      await runSync();
+      continue;
+    }
+    break;
   }
 }
 function setLoading(on, text = 'Rendering preview…') {
@@ -956,6 +960,8 @@ function onPanelInput(ev) {
     sel.adjustments[key] = Number(el.value);
     const row = el.closest('.slider-row'); if (row) { row.classList.add('modified'); liveOutputFor(el, el.value); }
     scheduleSync(55); scheduleOverlay();
+    // Keep the inspector status honest while the Auto Enhance layer's own sliders are edited.
+    if (sel.id === 'auto_enhance') renderAeCard();
     return;
   }
   if (el.matches('input[type="range"][data-prop]')) {
@@ -988,7 +994,11 @@ function onPanelChange(ev) {
   const el = ev.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
   if (el.matches('[data-ae], [data-ae-check]')) { onAeChange(ev); return; }
-  if (el.matches('input[data-adj]') && el.type === 'range') { ui.activeSlider = null; scheduleSync(0); }
+  if (el.matches('input[data-adj]') && el.type === 'range') {
+    ui.activeSlider = null; scheduleSync(0);
+    const sel = selectedLayer();
+    if (sel && sel.id === 'auto_enhance') { if (els.leftPanel) ui.keepPanelScroll = els.leftPanel.scrollTop; renderAll(); }
+  }
   else if (el.matches('input[data-prop]') && el.type === 'range') { ui.activeProp = null; scheduleSync(0); }
   else if (el.id === 'layer-name-input') {
     const sel = selectedLayer(); if (!sel) return; const v = el.value.trim() || sel.name; if (v !== sel.name) { pushHistory(); sel.name = v; markChanged({ message: 'Layer renamed' }); renderLeftPanel(); }
@@ -1192,6 +1202,9 @@ async function applyAutoEnhance({ prefs = null, source = 'toolbar' } = {}) {
   ui.aePick = false; ui.aeBusy = true; setAeBusyUi(true); updateChrome();
   let pushed = false;
   try {
+    await flushSync();
+    if (!state || state.id !== startId) return false;
+    if (pendingSync || els.saveState?.dataset.state === 'error') throw new Error('pending edits could not be saved');
     pushHistory(); pushed = true;
     const an = await api(`/api/projects/${startId}/enhance/analyze`, { method: 'POST', body: { preferences: usePrefs } });
     const res = await api(`/api/projects/${startId}/enhance/apply`, { method: 'POST', body: {
@@ -1241,6 +1254,9 @@ async function removeAutoEnhance() {
   ui.aePick = false; ui.aeBusy = true; setAeBusyUi(true); updateChrome();
   let pushed = false;
   try {
+    await flushSync();
+    if (!state || state.id !== startId) return;
+    if (pendingSync || els.saveState?.dataset.state === 'error') throw new Error('pending edits could not be saved');
     pushHistory(); pushed = true;
     const res = await api(`/api/projects/${startId}/enhance`, { method: 'DELETE' });
     if (!state || state.id !== startId || seq !== ui.aeSeq) return;
@@ -1279,6 +1295,9 @@ async function pickNeutralAt(nx, ny) {
   ui.aePick = false; ui.aeBusy = true; setAeBusyUi(true); updateChrome();
   let pushed = false;
   try {
+    await flushSync();
+    if (!state || state.id !== startId) return;
+    if (pendingSync || els.saveState?.dataset.state === 'error') throw new Error('pending edits could not be saved');
     pushHistory(); pushed = true;
     const res = await api(`/api/projects/${startId}/enhance/wb-pick`, { method: 'POST', body: {
       x: clamp(Number(nx) || 0, 0, 1), y: clamp(Number(ny) || 0, 0, 1), radius: 0.03, apply: true } });

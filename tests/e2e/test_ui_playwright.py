@@ -410,6 +410,18 @@ def test_auto_enhance_full_flow_desktop(browser, server):
         srv = page.evaluate("(id) => window.RasterGator.api('/api/projects/' + id)", pid)
         assert [l["id"] for l in srv["layers"]] == ["base", "auto_enhance"] and srv["auto_enhance"]["amount"] == 100
 
+        # Unsaved base-layer edit made immediately before a server Auto Enhance action is flushed, not overwritten.
+        page.click('.rail-btn[data-tab="layers"]')
+        page.click('#left-panel .layer-row[data-layer-row="base"] .layer-main')
+        page.click('.rail-btn[data-tab="adjust"]')
+        page.locator('#left-panel input[data-adj="contrast"]').evaluate(
+            "(el) => { el.value = '9'; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }")
+        page.click("#btn-auto-enhance")
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); return window.RasterGator.getUi().aeBusy === false && s.layers[0].adjustments.contrast === 9 && s.layers.length === 2 && s.layers[1].id === 'auto_enhance' && !!s.auto_enhance; }")
+        _wait_saved(page)
+        flushed = page.evaluate("(id) => window.RasterGator.api('/api/projects/' + id)", pid)
+        assert flushed["layers"][0]["adjustments"]["contrast"] == 9 and [l["id"] for l in flushed["layers"]] == ["base", "auto_enhance"]
+
         # Amount 50% re-plans toward neutral, never stacking a layer
         full_temp = st["temp"]
         _set_range(page, '#ae-card input[data-ae="amount"]', 50)
@@ -487,6 +499,14 @@ def test_auto_enhance_full_flow_desktop(browser, server):
         page.wait_for_function("() => { const s = window.RasterGator.getState(); return s && s.layers.length === 1 && s.layers[0].id === 'base' && !s.auto_enhance; }")
         _wait_saved(page)
         assert page.evaluate("() => window.RasterGator.getState().layers.length") == 1
+        # Preference off persists across reload and still leaves the reopened photo untouched
+        page.reload(wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && window.RasterGator.getState() && window.RasterGator.getUi().previewBitmap")
+        page.wait_for_function("() => window.RasterGator.getState().layers.length === 1 && !window.RasterGator.getState().auto_enhance")
+        page.click("#btn-prefs")
+        page.wait_for_selector("#pop-prefs:not(.hidden)")
+        assert not page.locator("#pref-auto-import").is_checked(), "auto-enhance-on-import preference must persist as OFF across reload"
+        page.keyboard.press("Escape")
         # demo never auto-enhances either
         page.click("#brand-home")
         page.wait_for_function("() => window.RasterGator.getUi().tab === 'adjust'")
@@ -558,6 +578,43 @@ def test_scopes_card_modal_and_mobile(browser, server):
         md = page.evaluate("() => window.RasterGator.getUi().scopesData")
         assert md["region"]["kind"] == "mask" and md["region"]["label"] == "Mask · Base Grade"
         assert 0 < md["region"]["coverage"] < 0.95 and "Mask · Base Grade" in page.locator("#scopes-card").inner_text()
+        # Full-image vs regional scope data are distinct and labelled
+        assert md["sample_count"] < data["sample_count"] and md["stats"]["mean_rgb"] != data["stats"]["mean_rgb"]
+        # Transformed-mask workflow through the real UI: rotate 90° + flip horizontally in Adjust.
+        # The sky mask must follow the transformed rendered image, so regional sample count/colour/luma stay invariant.
+        page.click('.rail-btn[data-tab="adjust"]')
+        page.click('#left-panel [data-action="rotate"]')
+        reg_key = f"mask:{mask_id}"
+        page.wait_for_function(
+            "(k) => { const u = window.RasterGator.getUi(); const d = u.scopesData; return window.RasterGator.getState().transform.rotate === 90 && d && d.region.key === k && d.image.width === 480 && d.image.height === 720 && !u.scopesLoading; }",
+            arg=reg_key)
+        _wait_saved(page)
+        rot = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert (rot["image"]["width"], rot["image"]["height"]) == (480, 720)
+        assert rot["region"]["label"] == "Mask · Base Grade"
+        assert abs(rot["region"]["coverage"] - md["region"]["coverage"]) < 0.003
+        assert abs(rot["sample_count"] - md["sample_count"]) <= max(12, int(0.01 * md["sample_count"]))
+        for a, b in zip(rot["stats"]["mean_rgb"], md["stats"]["mean_rgb"]):
+            assert abs(a - b) < 0.8, ("rotated mask region changed colour", md["stats"]["mean_rgb"], rot["stats"]["mean_rgb"])
+        assert abs(rot["stats"]["luma"]["mean"] - md["stats"]["luma"]["mean"]) < 0.8
+        page.evaluate("() => { window.__wfBeforeFlip = JSON.stringify(window.RasterGator.getUi().scopesData.waveform.data); }")
+        page.click('#left-panel [data-action="flip-h"]')
+        page.wait_for_function(
+            "(k) => { const u = window.RasterGator.getUi(); const d = u.scopesData; return window.RasterGator.getState().transform.flip_h === true && d && d.region.key === k && !u.scopesLoading && JSON.stringify(d.waveform.data) !== window.__wfBeforeFlip; }",
+            arg=reg_key)
+        _wait_saved(page)
+        flipped = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert flipped["region"]["label"] == "Mask · Base Grade"
+        assert abs(flipped["sample_count"] - rot["sample_count"]) <= max(12, int(0.01 * rot["sample_count"]))
+        for a, b in zip(flipped["stats"]["mean_rgb"], rot["stats"]["mean_rgb"]):
+            assert abs(a - b) < 0.8, ("flipped mask region changed colour", rot["stats"]["mean_rgb"], flipped["stats"]["mean_rgb"])
+        # Full-image scopes after transform are re-sampled for the new 480x720 render (not stale pre-transform data)
+        page.select_option('#scopes-card select[data-scope-region]', "image")
+        page.wait_for_function(
+            "() => { const u = window.RasterGator.getUi(); const d = u.scopesData; return !u.scopesLoading && d && d.region.key === 'image' && d.image.width === 480 && d.image.height === 720; }")
+        full_t = page.evaluate("() => window.RasterGator.getUi().scopesData")
+        assert full_t["region"]["label"] == "Whole image" and full_t["sample_count"] > md["sample_count"]
+        assert full_t["waveform"]["data"] != data["waveform"]["data"]
         # auto region sampling is labelled
         page.select_option('#scopes-card select[data-scope-region]', "auto:subject")
         _wait_scope(page, "auto:subject")

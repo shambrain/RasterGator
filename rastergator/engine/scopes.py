@@ -62,8 +62,14 @@ def compute_scopes(
 ) -> dict[str, Any]:
     """Compute luma waveform, RGB parade and Cb/Cr vectorscope for an image, optionally masked.
 
-    mask: optional 2-D array (uint8 0..255 or bool, same size as image). Pixels > 127 (or True) are sampled.
-    The input array is never modified.
+    mask is an optional 2-D array-like selecting which pixels are sampled (never which pixels are edited):
+      - bool dtype: True selects pixels directly; False excludes them.
+      - integer dtype (uint8 recommended): 0..255 mask convention; values > 127 select pixels.
+      - floating dtype: values must lie in the documented 0.0..1.0 range; values > 0.5 select pixels.
+    A mask with a different 2-D size is resampled to the image size deterministically. Empty/all-False masks
+    return the deterministic empty-sample result (zero grids/stats, sample_count 0). Non-2-D masks, zero-sized
+    arrays, non-finite/out-of-range floats, out-of-range integers and unsupported dtypes raise ValueError.
+    The input image and mask arrays are never modified.
     """
     img = _as_bgr8(image_bgr)
     H, W = img.shape[:2]
@@ -73,11 +79,33 @@ def compute_scopes(
 
     if mask is not None:
         m = np.asarray(mask)
-        if m.ndim == 3:
-            m = cv2.cvtColor(m, cv2.COLOR_BGR2GRAY)
-        if m.shape[:2] != (H, W):
-            m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
-        sel = m > 127 if m.dtype == np.uint8 or m.dtype == bool else m > 0.5
+        if m.ndim != 2:
+            raise ValueError(f"Scope mask must be a 2-D array, got {m.ndim} dimension(s) with shape {m.shape}")
+        if m.size == 0:
+            raise ValueError("Scope mask must not be zero-sized; use an all-False mask for an empty sample")
+        if m.dtype == np.bool_:
+            sel_raw = m.copy()
+        elif np.issubdtype(m.dtype, np.floating):
+            if not bool(np.isfinite(m).all()):
+                raise ValueError("Scope float mask must contain only finite values in 0.0..1.0")
+            fmin, fmax = float(m.min()), float(m.max())
+            if fmin < -1e-6 or fmax > 1.0 + 1e-6:
+                raise ValueError(f"Scope float mask must be in the documented 0.0..1.0 range (got {fmin:.4g}..{fmax:.4g})")
+            sel_raw = np.clip(m.astype(np.float32), 0.0, 1.0) > 0.5
+        elif np.issubdtype(m.dtype, np.integer):
+            imin, imax = int(m.min()), int(m.max())
+            if imin < 0 or imax > 255:
+                raise ValueError(f"Scope integer mask must use the 0..255 mask convention (got {imin}..{imax})")
+            sel_raw = m > 127
+        else:
+            raise ValueError(f"Unsupported scope mask dtype '{m.dtype}'; use bool, integer (uint8) or float in 0..1")
+        if sel_raw.shape != (H, W):
+            # Convert to the canonical 0/255 uint8 convention before deterministic resampling so boolean,
+            # integer and float masks with the same selection stay equivalent.
+            resized = cv2.resize(sel_raw.astype(np.uint8) * 255, (W, H), interpolation=cv2.INTER_LINEAR)
+            sel = resized > 127
+        else:
+            sel = sel_raw
     else:
         sel = None
 

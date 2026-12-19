@@ -118,6 +118,36 @@ def _state_hash(doc: dict, extra: str = "") -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
+def _scope_mask_single_channel(mask: np.ndarray) -> np.ndarray:
+    """Return a 2-D grayscale view/copy of stored or decoded mask data."""
+    arr = np.asarray(mask)
+    if arr.ndim == 2:
+        return np.ascontiguousarray(arr)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        return np.ascontiguousarray(arr[:, :, 0])
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        return cv2.cvtColor(np.ascontiguousarray(arr), cv2.COLOR_BGRA2GRAY)
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        return cv2.cvtColor(np.ascontiguousarray(arr), cv2.COLOR_BGR2GRAY)
+    raise ValueError(f"Scope mask must be single-channel or BGR/BGRA image data (got shape {arr.shape})")
+
+
+def _scope_mask_for_render(mask: np.ndarray, transform: dict | None, width: int, height: int) -> np.ndarray:
+    """Align an original-coordinate mask with the rendered photo.
+
+    Masks are stored in pre-transform canvas coordinates while ``render_document`` applies the project crop,
+    rotation and flips to the composited image. Reuse ``pipeline.apply_transform`` (same order and rounding)
+    so every pixel selected by scopes corresponds to the same region shown in the transformed preview/export.
+    """
+    m = _scope_mask_single_channel(mask)
+    m = pipeline.apply_transform(m, transform or {})
+    if m.ndim != 2:
+        raise ValueError("Transformed scope mask must remain single-channel")
+    if m.shape[:2] != (height, width):
+        m = cv2.resize(m, (width, height), interpolation=cv2.INTER_LINEAR)
+    return np.ascontiguousarray(m)
+
+
 def create_app(data_dir: str | None = None) -> FastAPI:
     app = FastAPI(title=APP_NAME, version=__version__, docs_url="/api/docs", redoc_url=None, openapi_url="/api/openapi.json")
     store = ProjectStore(data_dir or os.environ.get("RASTERGATOR_DATA") or os.path.join(REPO_ROOT, "data"))
@@ -429,8 +459,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 m = store.load_mask(pid, layer.get("mask"))
                 if m is None:
                     continue
-                if m.shape[:2] != (H, W):
-                    m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
+                # Stored masks are in pre-transform canvas coordinates; align with the rendered image first.
+                m = _scope_mask_for_render(m, doc.get("transform"), W, H)
                 union = np.maximum(union, (m > 127).astype(np.uint8) * 255)
                 names.append(layer.get("name") or layer.get("id") or "layer")
             if not names:
@@ -443,9 +473,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             m = store.load_mask(pid, mid)
             if m is None:
                 raise HTTPException(404, "Scope mask not found")
-            if m.shape[:2] != (H, W):
-                m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
-            scope_mask = m
+            scope_mask = _scope_mask_for_render(m, doc.get("transform"), W, H)
             kind = "mask"
             owner = next((l for l in doc.get("layers", []) if l.get("mask") == mid), None)
             label = f"Mask · {owner.get('name')}" if owner else f"Mask · {mid}"
