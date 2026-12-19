@@ -688,6 +688,39 @@ def test_future_snapshot_schema_blocks_commits_instead_of_pruning_pins(tmp_path)
     assert any(r["revision_id"] == pinned_rev for r in hm._load_index_locked(pid, after)["revisions"])
 
 
+def test_noop_finalization_survives_index_rebuild_as_finalized(tmp_path):
+    store, hm, doc = _setup(tmp_path)
+    pid = doc["id"]
+    edit = store.get(pid)
+    edit["layers"][0]["adjustments"]["exposure"] = 0.3
+    hm.commit_state(pid, edit, operation="adjustment", label="Exposure drag", operation_id="finalize-me", finalize=False)
+    active_head = store.get(pid)["_history"]["head_revision_id"]
+    assert hm.list_history(pid)["revisions"][0]["finalized"] is False
+    # A finalize-only PUT has the same state hash: index metadata is marked finalized with no new revision.
+    same = store.get(pid)
+    res = hm.commit_state(pid, same, operation="adjustment", label="Exposure drag", operation_id="finalize-me", finalize=True)
+    assert res["changed"] is False
+    assert hm.list_history(pid)["total"] == 2
+    assert hm.list_history(pid)["revisions"][0]["finalized"] is True
+    # Lose the manifest: rebuilding from the snapshot envelope (which predates no-op finalization) must still
+    # close the group durably rather than showing it in progress or allowing coalescing again.
+    idx = hm._index_path(pid)
+    os.remove(idx)
+    if os.path.exists(hm._backup_index_path(pid)):
+        os.remove(hm._backup_index_path(pid))
+    hm2 = HistoryManager(store)
+    hist = hm2.list_history(pid)
+    assert hist["total"] == 2 and hist["head_revision_id"] == active_head
+    assert hist["revisions"][0]["finalized"] is True
+    assert any("closed during history index rebuild" in s for s in hist["recovery"]["issues"])
+    # Same operation ID with a new state must create a new revision now that the rebuilt head is finalized.
+    changed = store.get(pid)
+    changed["layers"][0]["adjustments"]["exposure"] = 0.45
+    res2 = hm2.commit_state(pid, changed, operation="adjustment", label="Next change", operation_id="finalize-me", finalize=True)
+    assert res2["changed"] is True and res2["head_revision_id"] != active_head
+    assert hm2.list_history(pid)["total"] == 3
+
+
 def test_deterministic_gzip_and_snapshot_envelope(tmp_path):
     store, hm, doc = _setup(tmp_path)
     pid = doc["id"]

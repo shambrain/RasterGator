@@ -577,6 +577,11 @@ class HistoryManager:
                     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
                         raise HistoryValidationError("Snapshot sequence invalid")
                     meta = envelope.get("metadata") if isinstance(envelope.get("metadata"), dict) else {}
+                    # A rebuilt index closes any unfinished active group rather than leaving it "in progress":
+                    # the snapshot envelope may predate a no-op finalization, and an interrupted group must not
+                    # be silently coalesced again after manifest loss.
+                    if not bool(meta.get("finalized", True)):
+                        self._add_issue(pid, f"Unfinished revision group {rid} closed during history index rebuild")
                     entry = {
                         "revision_id": rid,
                         "sequence": seq,
@@ -593,7 +598,7 @@ class HistoryManager:
                         "restored_from_revision_id": envelope.get("restored_from_revision_id"),
                         "operation_id": envelope.get("operation_id"),
                         "snapshot_format_version": envelope.get("schema_version", SNAPSHOT_FORMAT_VERSION),
-                        "finalized": bool(meta.get("finalized", True)),
+                        "finalized": True,
                     }
                     if rid in by_id:
                         self._add_issue(pid, f"Duplicate snapshot file for {rid} ignored")
