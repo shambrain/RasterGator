@@ -4,12 +4,14 @@
 [![Release](https://img.shields.io/github/v/release/shambrain/RasterGator?label=release&color=0b3dff)](https://github.com/shambrain/RasterGator/releases)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Native](https://img.shields.io/badge/native-C%2B17%20%C2%B7%20MSVC%20%2F%20CMake-6f42c1)](native/README.md)
-[![Tests](https://img.shields.io/badge/tests-108%20native%20%C2%B7%2080%20fallback%20%C2%B7%206%20E2E-2ea043)](#testing)
+[![Tests](https://img.shields.io/badge/tests-133%20native%20%C2%B7%20105%20fallback%20%C2%B7%208%20E2E-2ea043)](#testing)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **Calm, capable photo editing — local, private and non-destructive.**
 
 > **Project dashboard:** [docs/PROGRESS.md](docs/PROGRESS.md) — feature status, verified metrics, limitations, roadmap and open issues.
+>
+> **New in 1.3 - persistent revision history (issue #3):** immutable compressed revisions, crash-safe transactions, named snapshots, retention/compaction and an accessible desktop/mobile History panel. See [docs/HISTORY_FORMAT.md](docs/HISTORY_FORMAT.md).
 >
 > **New in 1.2 — calibrated image quality:** one-click [Auto Enhance](docs/AUTO_ENHANCE_SPEC.md) (#8) with confidence-gated white balance, scene mood and skin/detail protections; a 28-image CC0 [photo-fidelity corpus and measured quality gates](docs/IMAGE_QUALITY_BENCHMARKS.md) (#9); and [luma waveform, RGB parade & Cb/Cr vectorscope](docs/AUTO_ENHANCE_SPEC.md) (#10).
 >
@@ -17,14 +19,14 @@
 
 | App info | |
 |---|---|
-| Version / status | **1.2.0** — active · CI green on Windows and Linux |
+| Version / status | **1.3.0** — active · CI green on Windows and Linux |
 | Stack | Python 3.11 · FastAPI · NumPy / OpenCV / Pillow · **C++17 native kernels** (pybind11 + CMake + Visual Studio) · dependency-free ES-module SPA |
-| Storage & privacy | Local files only (`data/projects/<id>/project.json`, assets, masks, thumbnails). No accounts, cloud, telemetry or CDN |
+| Storage & privacy | Local files only (`data/projects/<id>/project.json`, assets, masks, thumbnails, `history/` revisions and named snapshot index). No accounts, cloud, telemetry or CDN |
 | Platforms | Windows (one-step launchers + Visual Studio native build), macOS, Linux; responsive desktop / tablet / phone UI |
-| Tests | **108** with native C++ core (1 skipped) · **80** pure-Python fallback (29 native tests skipped) · **6** optional Playwright flows · 28-fixture CC0 quality corpus |
+| Tests | **133** with native C++ core (1 skipped) · **105** pure-Python fallback (29 native tests skipped) · **8** optional Playwright flows · 28-fixture CC0 quality corpus · persistent-history failure/recovery suite |
 | License | MIT for project code · YOLOv8n model + dependencies noted in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 
-RasterGator 1.2 is a complete local-first photo editor with a deliberately simple, Fluent-inspired frontend and a real Python + C++17 image-processing backend. Layers, precise masks, sky replacement, colour-reference matching, retouching, calibrated one-click **Auto Enhance** and photographic **scopes** all run on your computer. No accounts, no subscriptions, no cloud, no telemetry.
+RasterGator 1.3 is a complete local-first photo editor with a deliberately simple, Fluent-inspired frontend and a real Python + C++17 image-processing backend. Layers, precise masks, sky replacement, colour-reference matching, retouching, calibrated one-click **Auto Enhance** and photographic **scopes** all run on your computer. No accounts, no subscriptions, no cloud, no telemetry.
 
 The hot pixel kernels ship as an optional native **C++17 extension built with Visual Studio (MSVC + CMake)** — about **3.4× faster adjustments, 3.5× faster Auto Enhance apply and 25× faster blending** — with an automatic trickle-down to the original NumPy/OpenCV engine whenever the extension is not built. Auto Enhance analysis, confidence planning and scopes stay in audited Python/OpenCV and are cached per source/render hash.
 
@@ -38,6 +40,16 @@ The hot pixel kernels ship as an optional native **C++17 extension built with Vi
 |---|---|
 | ![Layers panel with sky replacement and drag grips](docs/screenshots/layers-sky.jpg) | ![Mobile masks drawer with native badge](docs/screenshots/mobile-masks.jpg) |
 
+## What's new in 1.3 - persistent revision history
+
+- **Persistent timeline (`rastergator/history.py`).** Compressed immutable snapshots in `data/projects/<id>/history/revisions/` plus a small `index.json`, a transaction journal in `pending/` and named-snapshot pointers in `snapshots/index.json`. `ProjectStore` still owns `project.json`, assets and masks; `project._history` carries the committed head marker as storage metadata.
+- **Every mutation is captured.** Normal slider/preset/layer/mask/transform edits coalesce autosaves under one operation ID; Auto Enhance apply/remove, WB picker, automatic/brush masks, retouch, sky/reference/overlay and undo/redo all commit history transactions. Repeated identical states are deduplicated by canonical state hash.
+- **Crash-safe transactions.** Snapshot validation (state hash + gzip checksum), journal write, atomic project save, atomic index update, then cleanup; startup/read-time recovery rolls forward committed project changes, discards uncommitted snapshots, isolates corrupt revisions and rebuilds a corrupt index from immutable snapshots. Restores validate assets, masks and renderability before committing.
+- **Named snapshots & retention.** Duplicate snapshot names are allowed; IDs are internal. Snapshots pin revisions, so compaction keeps them while trimming ordinary revisions (default latest 100), enforcing a 100-snapshot limit and a 50 MiB per-project revision-data budget. Compaction never deletes assets or masks and reports over-budget pinned histories instead of deleting snapshots.
+- **History interface.** Right-inspector History card; modal timeline (newest first, paginated) and named-snapshot section; inspect a revision before explicitly restoring it; create/rename/restore/delete snapshots via accessible dialogs with focus trapping/restoration, Escape dismissal and ARIA labels; mobile layout fits 390 px. `Ctrl+K` commands: Open Revision History, Create Named Snapshot, Restore Previous Revision.
+- **Measured (`scripts/benchmark_history.py`, 800×600 layered project with 5 layers, 3 masks, Auto Enhance metadata and 15 commits):** revision capture median **79.7 ms** (incl. project save/thumbnail), snapshot compression median **0.12 ms**, history list median **3.3 ms** (17 revisions), named-snapshot create **9.0 ms**, restore **49.4 ms** median, startup recovery **2.2 ms**, **~1.0 KB** history growth per small synthetic commit, and **~68 KB** peak traced memory to list 200 revisions. See [docs/HISTORY_FORMAT.md](docs/HISTORY_FORMAT.md).
+- **Verification:** fallback **105 passed, 29 skipped**; native **133 passed, 1 skipped**; Playwright **8 passed** including the desktop/mobile edit → snapshot → sky → reload → restore → undo/redo → snapshot rename/delete → backend-restart scenario. Crash/failure injection covers journal/save/index failures, orphan cleanup, corrupt index/backup rebuild, corrupt single-revision isolation, missing mask/retouch asset refusal, quota overruns and stale-head 409 conflicts.
+
 ## What's new in 1.2 — calibrated image quality
 
 - **One-click Auto Enhance (issue #8).** A visible **Auto Enhance** toolbar button and palette command add or replace a single editable `auto_enhance` adjustment layer at index 1, above Base Grade and beneath your layers. The status card (right inspector + inline in Adjust) offers **Amount 0–100%**, **Natural / Balanced / Vivid** intent, **Preserve scene mood** (ON), **Protect faces & skin** (ON), locked **Preserve texture & detail**, **Re-analyse**, **Remove**, **Show analysis** and **Pick neutral**.
@@ -46,7 +58,7 @@ The hot pixel kernels ship as an optional native **C++17 extension built with Vi
 - **Versioned, idempotent API.** `POST /api/projects/{pid}/enhance/analyze` (no project mutation, cached by source hash + engine version + options), `POST .../enhance/apply` (validates `source_hash`, `engine_version`, `analysis_id`; 409 on stale analysis/source; re-apply replaces one layer and returns `changed:false` when already current), `DELETE .../enhance` (removes only the auto layer), and `POST .../enhance/wb-pick` (neutral picker on the current render). Explicit Pydantic request/response schemas; metadata lives under `project.auto_enhance`.
 - **Photo-fidelity corpus + measured gates (issue #9).** 28 CC0 fixtures (22 deterministic procedural scenes + 6 real Wikimedia Commons photographs, attribution + SHA-256 in `tests/fixtures/photo_quality/manifest.json`). See [docs/IMAGE_QUALITY_BENCHMARKS.md](docs/IMAGE_QUALITY_BENCHMARKS.md) for the measured baseline, thresholds, per-fixture results, 100% crop review and known limits; artifacts in `docs/review/v1.2/` and `docs/auto_enhance_baseline_v1.2.json`.
 - **Waveform, RGB parade & vectorscope (issue #10).** `GET /api/projects/{pid}/scopes` returns deterministic normalised grids over the current render or a labelled region (`image`, `mask:<id>`, `mask:visible`, `auto:subject|sky|skin|faces`). The right-inspector card has tabs and region select; the palette/expand button opens a larger modal for narrow screens. Every surface is labelled **8-bit sRGB**; vectorscope draws a neutral crosshair + chroma rings and **no universal skin-tone target line**. Responses are cached per render hash; pixels are never mutated.
-- **Measured in this release** (`scripts/benchmark_native.py`, 12-thread Windows host, MSVC 19.52, 1600×1067 demo):
+- **Measured in this release** (`scripts/benchmark_native.py`, 12-thread Windows host, MSVC 19.52, 1600×1057 demo):
 
 | Path | Python + NumPy/OpenCV | C++17 native | Speed-up |
 |---|---:|---:|---:|
@@ -70,7 +82,7 @@ The hot pixel kernels ship as an optional native **C++17 extension built with Vi
   - **Drag-to-reorder layer stack** by the grip handle (base stays grounded; Up/Down buttons remain for keyboard and touch).
   - **Touch gestures** — two-finger pinch zoom and pan, double-tap zoom in/out, plus the existing tap tool rail and slide-in drawer.
   - **Fluent surface polish** — acrylic popovers and command palette, selection pill on the rail, subtle primary-button depth, hover/elevation transitions, drag indicators and a live compute badge (`C++17 · 12 threads` or `Python core`) in the status bar and Help.
-- **Measured speed-ups** (`scripts/benchmark_native.py`, 12-thread Windows host, 1600×1067 demo):
+- **Measured speed-ups** (`scripts/benchmark_native.py`, 12-thread Windows host, 1600×1057 demo):
 
 | Kernel / pipeline | Python + NumPy/OpenCV | C++17 native | Speed-up |
 |---|---:|---:|---:|
@@ -100,6 +112,7 @@ The hot pixel kernels ship as an optional native **C++17 extension built with Vi
 - **Calm Focus mode (`F`)** — hides the inspector and secondary chrome so the photo gets the room.
 - **Before / after** — hold `\` or the Original button; `/` toggles a draggable split comparison.
 - **Autosave & undo/redo** — edits save quietly to local files; undo covers 45 steps including masks, retouch copies, presets, layers, reorders, transforms, auto tone and Auto Enhance (apply, amount/intent/toggle re-plan, picker, remove and re-analyse restore the matching metadata too). Reload the page or reopen the project and everything is still there.
+- **Persistent revision history & named snapshots (issue #3)** - every meaningful edit (sliders, presets, layers, masks, brush, retouch, sky, reference, overlay, transforms, Auto Enhance, white-balance picker, undo/redo and server-side operations) is captured as an immutable compressed snapshot in history/. Restore any retained revision or named snapshot as a new reversible change without losing newer history; undo/redo remains available as the fast 45-step in-memory path. Browse, inspect and restore from the right-inspector History card or Ctrl+K **Open Revision History**; create/rename/restore/delete named snapshots through accessible dialogs on desktop and phone. Retention keeps the latest 100 ordinary revisions, preserves snapshot-pinned revisions and honours a configurable per-project storage budget. See [docs/HISTORY_FORMAT.md](docs/HISTORY_FORMAT.md).
 - **Six themes** — one default plus five calm options drawn from the icon's blue → cyan → mint/green palette, each verified to WCAG AA text contrast.
 - **Responsive & accessible** — four-column desktop → tablet → phone with slide-in tool drawer; no horizontal overflow from 360 px up; keyboard shortcuts, visible focus rings, ARIA labels, reduced-motion respect and an in-app toggle; pinch and double-tap zoom on touch.
 
@@ -241,9 +254,11 @@ scripts/make_skies.py               regenerates the synthetic sky plates
 scripts/make_quality_fixtures.py    regenerates 22 procedural quality scenes; verifies all 28 CC0 fixture hashes
 scripts/evaluate_quality_corpus.py  baseline metrics, before/after images, review sheets, 100% crops
 scripts/benchmark_native.py         Python reference vs C++17 micro-benchmark (incl. Auto Enhance/scopes)
-tests/                              pytest backend suite: 80 fallback / 108 with native core
+scripts/benchmark_history.py        revision capture, snapshot/restore, recovery, memory and disk-growth benchmark
+tests/                              pytest backend suite: 105 fallback / 133 with native core (history tests included)
 tests/fixtures/photo_quality/       28 CC0 fixtures + manifest (purpose, provenance, licence, SHA-256)
-tests/e2e/                          optional Playwright browser tests (6 flows)
+tests/e2e/                          optional Playwright browser tests (8 flows incl. persistent-history restart scenario)
+docs/HISTORY_FORMAT.md              persistent revision/snapshot storage, transaction, recovery and API contract
 docs/AUTO_ENHANCE_SPEC.md           authoritative Auto Enhance product/engineering contract
 docs/IMAGE_QUALITY_BENCHMARKS.md    measured corpus baseline, thresholds, human 100% review, limits
 docs/auto_enhance_baseline_v1.2.json  machine-readable analysis/plan/metrics baseline
@@ -272,14 +287,14 @@ requirements-dev.txt                + pytest, httpx, playwright
 ## Testing
 
 ```bash
-# Backend + API + quality + scopes suite (80 passed, 29 native tests skipped in fallback)
+# Backend + API + quality + scopes + history suite (105 passed, 29 native tests skipped in fallback)
 pip install -r requirements-dev.txt
 python -m pytest -q
 
 # Force pure-Python fallback explicitly
 # PowerShell: $env:RASTERGATOR_NATIVE="0"; python -m pytest -q
 
-# Build native kernels, then run everything including native parity (108 passed, 1 skipped)
+# Build native kernels, then run everything including native parity (133 passed, 1 skipped)
 .\native\build.ps1             # Windows
 ./native/build.sh              # macOS / Linux
 python -m pytest -q
@@ -288,12 +303,12 @@ python -m pytest -q
 python scripts/make_quality_fixtures.py --check
 python scripts/evaluate_quality_corpus.py --write-images C:\temp\rg-quality --json docs\auto_enhance_baseline_v1.2.json
 
-# Optional browser flows (6 tests; needs Google Chrome or `playwright install chromium`)
+# Optional browser flows (8 tests; needs Google Chrome or `playwright install chromium`)
 # PowerShell: $env:RG_E2E="1"; python -m pytest tests/e2e -q
 pytest tests/e2e -q
 ```
 
-The backend suite covers adjustment mathematics, presets, auto tone/white balance, reference matching, every mask algorithm on synthetic images, brush stroke add/subtract/feather, project store atomicity and validation, upload handling (RGBA and EXIF), the full HTTP contract, export formats, transforms, detection, auto/brush masks, retouch copy semantics, sky/reference/overlay uploads, render caching and path-safety checks. v1.2 adds pure Auto Enhance analysis/planning tests, API lifecycle tests (idempotent apply, replace/remove, metadata sync on PUT, stale hash/version/analysis 409s, WB picker), 28-fixture photographic-fidelity regression tests against measured thresholds, and scopes engine/API/cache/region tests. With the native module built, parity/dispatch tests cover every adjustment case, all nine blend modes and the Auto Enhance plan against the Python reference and verify the public API dispatches to C++. The optional Playwright suite drives a real uvicorn server with Chrome: desktop editing/export/reload, layer grip drag-reorder, mobile drawer, the complete Auto Enhance flow (import preference ON, undo/redo, amount/intent/toggles, picker, analysis modal, remove/retry, preference OFF), import failure + Retry with a clean project, and Scopes card/modal/region sampling on desktop and phone.
+The backend suite covers adjustment mathematics, presets, auto tone/white balance, reference matching, every mask algorithm on synthetic images, brush stroke add/subtract/feather, project store atomicity and validation, upload handling (RGBA and EXIF), the full HTTP contract, export formats, transforms, detection, auto/brush masks, retouch copy semantics, sky/reference/overlay uploads, render caching and path-safety checks. v1.2 adds pure Auto Enhance analysis/planning tests, API lifecycle tests (idempotent apply, replace/remove, metadata sync on PUT, stale hash/version/analysis 409s, WB picker), 28-fixture photographic-fidelity regression tests against measured thresholds, and scopes engine/API/cache/region tests. With the native module built, parity/dispatch tests cover every adjustment case, all nine blend modes and the Auto Enhance plan against the Python reference and verify the public API dispatches to C++. v1.3 adds core history storage/transaction/retention/migration/failure-injection tests and API snapshot/restore/409 tests; the optional Playwright suite drives a real uvicorn server with Chrome: persistent-history desktop/mobile edit → Auto Enhance → mask → snapshot → sky opacity → reload → restore/undo/redo → snapshot rename/delete → backend restart, plus desktop editing/export/reload, layer grip drag-reorder, mobile drawer, the complete Auto Enhance flow (import preference ON, undo/redo, amount/intent/toggles, picker, analysis modal, remove/retry, preference OFF), import failure + Retry with a clean project, and Scopes card/modal/region sampling on desktop and phone.
 
 GitHub Actions runs on Ubuntu and Windows: first the pure-Python fallback suite, then the native build (MSVC on Windows, GCC + CMake on Linux), then the full native suite and a meta/boot check.
 
@@ -302,12 +317,12 @@ GitHub Actions runs on Ubuntu and Windows: first the pure-Python fallback suite,
 - **Local by default.** The server listens on `127.0.0.1` only. No analytics, no remote fonts, no CDN assets, no network calls outside your machine. Do not expose the server to untrusted networks without your own authenticated proxy.
 - **Input limits:** up to 80 MB and 80 megapixels; JPEG, PNG, WebP, TIFF, BMP and other Pillow-readable images. EXIF orientation is applied; transparency is flattened onto white for source photos.
 - **Non-destructive:** the original is preserved as `source.png`; retouch writes `retouch_*.png` copies; masks are separate grayscale PNGs. Old mask/retouch files are kept (no garbage collection yet).
-- **Undo history** lives in memory per tab (45 steps) and resets on reload; your saved project does not. Auto Enhance's applied layer, preferences, manual-edit flag and WB picks are part of synced project state, so undo/redo immediately persists the matching layer + metadata.
+- **Undo history** remains a fast 45-step in-memory stack per tab, while **persistent history** (issue #3) stores immutable revisions and named snapshots in `history/` across reloads and backend restarts. Restoring a revision or snapshot is itself a new revision; undo after a restore returns to the pre-restore state. Auto Enhance, WB picks, masks, retouch, sky/reference/overlay and transforms all record revisions. History storage is bounded (latest 100 ordinary revisions, 100 named snapshots, 50 MiB revision-data budget per project; override with `RASTERGATOR_HISTORY_MAX_REVISIONS`, `RASTERGATOR_HISTORY_MAX_SNAPSHOTS`, `RASTERGATOR_HISTORY_BUDGET_BYTES`). Asset/mask garbage collection is intentionally out of scope.
 - **Auto Enhance is conservative, not omniscient:** it works on the 8-bit sRGB working source (JPEG white balance baked in; RAW/HDR/ICC pending issue #6), abstains when neutral evidence is weak/mixed or a warm/cool/night look is deliberate, never applies automatic clarity/dehaze/sharpen/denoise, and uses global skin/face caps rather than regional rewrites. Photo-detail and 100% crops of this release are recorded in `docs/review/v1.2/` and `docs/IMAGE_QUALITY_BENCHMARKS.md`.
 - **Scopes** sample the current render (or a labelled mask/auto region) and are cached per render hash; they are 8-bit sRGB diagnostics and deliberately omit a universal skin-tone target line.
 - **Native parity nuance:** the grain slider uses a C++ `mt19937` noise field rather than NumPy's generator, so grain texture is statistically identical but not bit-identical; all other adjustments and blend modes stay within 1–5 levels of the Python reference. Native kernels are optional; the Python path always works.
 - **AI assistance is classical + small-model:** YOLOv8n at 320 px for detection, GrabCut and colour heuristics for sky/subject/object masks, Haar cascades for faces, OpenCV Telea inpainting for retouch. Tricky photos may need a brush stroke; that is exactly why masks stay editable and visible.
-- **Undo history, multi-tab editing and RAW/HDR** are out of scope for 1.x. Concurrent tabs editing the same project use last-write-wins.
+- **Persistent history is single-process/local-first by design** (no multi-user collaboration). Concurrent browser tabs send a server-side expected-head precondition and receive `409 stale_head` instead of silently overwriting newer work; reload before continuing. RAW/HDR/ICC remain pending issue #6. Named snapshots and pinned revisions are never silently deleted to satisfy a quota; over-budget history is reported in the UI and API.
 - **Third-party model:** the bundled `yolov8n.onnx` is from Ultralytics (AGPL-3.0); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). All other code and the native C++ sources in this repository are MIT-licensed. The demo and sky images are procedurally generated and contain no personal photos.
 
 ## Design research & credits

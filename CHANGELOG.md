@@ -6,6 +6,48 @@ All notable changes to RasterGator are documented here. The format follows [Keep
 
 Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](docs/PROGRESS.md#roadmap). Nothing is merged to `main` without passing the fallback + native test jobs on Windows and Linux.
 
+## [1.3.0] - 2026-12-19
+
+**Theme: persistent revision history, named snapshots and project recovery (issue #3).**
+
+### Added
+
+- **Persistent history engine (`rastergator/history.py`)** - immutable compressed editable-state snapshots in `data/projects/<id>/history/revisions/*.json.gz`, versioned manifest `history/index.json` (+ `.bak`), per-project `snapshots/index.json`, transaction journal `pending/*.json`, and a storage-only `_history` marker in `project.json`. Canonical SHA-256 state hash + gzip SHA-256 checksum; gzip uses fixed `mtime=0` for deterministic bytes. Excludes rendered images, zoom/pan/cursor/modal state and temporary detections; never modifies original assets/masks.
+- **Crash-safe transactions & recovery** - per-project lock; snapshot validation → journal → atomic project save with head marker → atomic index replace → journal cleanup. Startup (`create_app`) and read-time recovery handle every journal boundary idempotently: committed project/index roll-forward, uncommitted snapshot cleanup, temp cleanup, stale journal removal, corrupt index rebuild from snapshots, corrupt single-revision isolation, and degraded diagnostics that never prevent opening/exporting the project.
+- **Revision capture for every mutation** - all project routes (PUT edits, Auto Enhance apply/remove/re-analyse, WB picker, auto/brush masks, retouch, sky builtin/upload, reference, overlay, project import) commit revisions through `HistoryManager`. PUT supports `operation`, `label`, `operation_id`, `finalize` and `expected_head_revision_id` (or headers); repeated autosaves within an operation coalesce into one active revision, finalization closes it, unknown operation strings are preserved, and repeated identical states are deduplicated.
+- **History and snapshot API** (`rastergator/models.py`, `rastergator/app.py`) - `GET /api/projects/{pid}/history?limit&offset`, `GET .../history/{revision_id}`, `POST .../history/{revision_id}/restore`, `GET/POST .../snapshots`, `PATCH/DELETE .../snapshots/{snapshot_id}`, `POST .../snapshots/{snapshot_id}/restore`. Strict IDs, Pydantic request/response models, structured 404/409/422 errors (`stale_head`, `revision_unavailable`, `missing_dependencies`, `history_quota`, `unsupported_history_schema`). Restores are new revisions (`revision_restore`/`snapshot_restore`) retaining all newer history; restoring the current state is a harmless no-op.
+- **Pre-restore validation** - snapshot checksum/state hash, schema version, asset existence/decoding, mask decode, unique/non-empty layer invariants and a render smoke test; missing retouched base assets or masks are reported without mutating the project.
+- **Named snapshots** - pointers to immutable revisions (no image copies); unique internal IDs, trimmed 1-80 char names with control-character sanitisation, duplicate names allowed, rename metadata-only, delete pointer-only and repeated deletion harmless, max 100 snapshots (configurable), pinned revisions protected from retention.
+- **Retention, compaction and quotas** - keep latest 100 unpinned revisions, preserve snapshot-pinned revisions, 50 MiB per-project revision-data budget, never delete head/pinned/pending dependencies, never silently delete snapshots, report over-budget state; compaction is journalled and removes only revision snapshot files (assets/masks untouched). Env overrides: `RASTERGATOR_HISTORY_MAX_REVISIONS`, `RASTERGATOR_HISTORY_MAX_SNAPSHOTS`, `RASTERGATOR_HISTORY_BUDGET_BYTES`.
+- **History UI** - right-inspector History card (head, snapshot count, usage); modal with paginated newest-first revision timeline, read-only revision detail inspection before explicit restore, named snapshots section, accessible create/rename form dialog, explicit restore/delete confirmations, storage/retention meter, recovery warnings, legacy migration indicator, focus trap/restoration, Escape dismissal, ARIA labels, reduced-motion compatibility and 390 px mobile layout. `Ctrl+K` commands: **Open Revision History**, **Create Named Snapshot**, **Restore Previous Revision**.
+- **Undo/redo + autosave integration** - persistent timeline complements the existing 45-step in-memory undo/redo. Restore pushes the pre-restore state onto the in-memory stack so Undo recovers it and Redo reapplies it; every persisted undo/redo/restore is a revision. Slider drags group autosaves under one operation; `flushSync()` finalizes and drains pending saves before history/restore/snapshot actions and failed saves block them. All project mutations send an expected-head precondition; stale tabs receive `409 stale_head` instead of overwriting newer work.
+- **Migration** - API-created projects get an `import` baseline; existing v1.0-v1.2 projects without `history/` get exactly one `history_started` baseline labelled "History started" preserving Auto Enhance metadata, masks, transforms and original source bytes. Migration is idempotent and never fabricates prior edits.
+- **Tests** - `tests/test_history.py` (15) and `tests/test_history_api.py` (10) covering deterministic hashing/compression, dedupe, grouping, A→B→C→restore→D semantics, stale-head 409, missing mask/retouch dependencies, corrupt index rebuild, single-revision corruption isolation, failure injection at journal/save/index/cleanup boundaries, orphan cleanup, retention/pins/quota overrun, migration, snapshot validation/CRUD, all server mutation categories, restart persistence and interrupted-index recovery on a new app instance. Playwright adds a desktop+mobile full scenario including backend restart recovery. `scripts/benchmark_history.py` measures latency, memory and disk growth.
+
+### Changed
+
+- Version bumped to **1.3.0**; `project.json` now carries the internal `_history` commit marker; `StateUpdate` accepts optional history metadata while remaining backward-compatible with older API clients.
+- `ProjectStore.save()` uses a unique temporary filename, fsync where supported and atomic replace; application mutations are committed through `HistoryManager` rather than direct saves.
+- History and named snapshots persist independently of browser memory/reload; in-memory undo stack still resets on reload while the revision timeline and snapshots remain. Multi-tab overwrite protection via expected-head 409.
+- Documentation: added `docs/HISTORY_FORMAT.md` implementation sections; updated README, ARCHITECTURE, PROGRESS and AUTO_ENHANCE_SPEC.
+
+### Measured performance (Windows host, Python 3.11 fallback, `scripts/benchmark_history.py`, 800x600 project with 5 layers, 3 masks, Auto Enhance metadata, 15 commits)
+
+| Operation | Measured |
+|---|---:|
+| Revision capture (incl. atomic save + thumbnail) | median 79.7 ms (min 72.8, max 89.9) |
+| Snapshot compression/hash envelope | median 0.12 ms (max 0.25) |
+| History list (17 revisions, limit 50) | median 3.3 ms (max 7.7) |
+| Named snapshot create | median 9.0 ms |
+| Snapshot restore | median 49.4 ms (max 126.3) |
+| Startup recovery scan | 2.2 ms |
+| History disk growth / commit | ~1.0 KB (15,014 bytes over 15 commits) |
+| Memory to list 200 revisions | 42.7 KB current / 67.7 KB peak traced |
+
+### Verification
+
+- Pure-Python fallback: **105 passed, 29 skipped**; native MSVC: **133 passed, 1 skipped**; Playwright: **8 passed** (desktop + mobile persistent-history scenario including backend restart and existing v1.2 flows). CI on Ubuntu + Windows is recorded on the v1.3 pull request.
+
 ## [1.2.0] — 2026-12-19
 
 **Theme: calibrated image quality — Auto Enhance, photo-fidelity corpus, photographic scopes.**
@@ -44,7 +86,7 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 - Undo/redo always syncs to the server after restoring a snapshot (fixes persistence of undo after direct-server actions such as Auto Enhance apply/remove); sync payload includes `auto_enhance` metadata.
 - Mobile top bar hides Focus and Prefs text buttons to keep room for Auto Enhance; Auto Enhance remains accessible in the toolbar, Adjust inline card and palette.
 
-### Performance (12-thread Windows host, MSVC 19.52, 1600×1067 demo)
+### Performance (12-thread Windows host, MSVC 19.52, 1600×1057 demo)
 
 | Path | Python + NumPy/OpenCV | C++17 native | Speed-up |
 |---|---:|---:|---:|
@@ -91,7 +133,7 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 - `LICENSE` reduced to pure MIT text so GitHub detects the license correctly; third-party notices moved to `THIRD_PARTY_NOTICES.md`.
 - Documentation now describes the native/fallback dispatch, solution format differences, and measured benchmarks.
 
-### Performance (measured on development host, 12 threads, MSVC 19.52, 1600×1067 demo)
+### Performance (measured on development host, 12 threads, MSVC 19.52, 1600×1057 demo)
 
 | Pipeline | Python + NumPy/OpenCV | C++17 native | Speed-up |
 |---|---:|---:|---:|
