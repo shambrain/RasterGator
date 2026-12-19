@@ -317,7 +317,7 @@ def _analyze_regions(image_bgr: np.ndarray, *, compute_subject: bool = True):
             skin_mask = face_mask
             skin_conf = _clamp(0.46 + 0.34 * face_conf, 0.0, 1.0)
             skin_note = "face ellipses (skin colour unreliable)"
-    elif 0.002 <= raw_skin_cov <= 0.82 and raw_skin_b.any():
+    elif 0.010 <= raw_skin_cov <= 0.82 and raw_skin_b.any():
         # Without a detected face: normal portraits need subject/centre support; macro close-ups may fill the frame,
         # but beige cloth or wood dominating >82% of the frame is still rejected as "dominant surface".
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -331,10 +331,16 @@ def _analyze_regions(image_bgr: np.ndarray, *, compute_subject: bool = True):
         sky_frac = float((raw_skin_b & (sky_mask > 127)).sum()) / float(max(1, skin_px))
         closeup = raw_skin_cov > 0.34
         if closeup:
-            plausible = (sky_frac <= 0.15 and centre_frac >= 0.35
-                         and float(np.median(reg_a[raw_skin_b])) >= 7.5)
+            med_a = float(np.median(reg_a[raw_skin_b]))
+            med_b = float(np.median(reg_b[raw_skin_b]))
+            # Skin/close-up has strong red-green a* without the very yellow/orange b* of sunset skies,
+            # tungsten walls or furniture. Reject broad warm scenery misread as a macro face.
+            plausible = (sky_frac <= 0.15 and centre_frac >= 0.35 and med_a >= 7.5
+                         and med_b <= 1.35 * med_a + 3.0)
         else:
-            plausible = sky_frac <= 0.38 and max(subj_frac, centre_frac) >= 0.48 and subj_frac >= 0.02
+            med_a = float(np.median(reg_a[raw_skin_b]))
+            plausible = (sky_frac <= 0.38 and max(subj_frac, centre_frac) >= 0.48
+                         and subj_frac >= 0.02 and med_a >= 3.0)
         if plausible:
             skin_mask = (raw_skin_b.astype(np.uint8) * 255)
             quality = centre_frac if closeup else max(subj_frac, centre_frac)
@@ -390,7 +396,7 @@ def _neutral_estimate(proxy: np.ndarray, lab: np.ndarray, masks: dict):
     sky = masks.get("sky")
     # Plausible neutral surface: bright enough to carry colour information, not clipped, not too colourful,
     # reasonably smooth. Moderate casts (sat up to ~0.40) are still evaluated; strong colour is not.
-    cand = (sat < 0.50) & (mx > 0.46) & (mx < 0.985) & (mn > 0.14) & (chroma_lab < 42.0) & (grad_n < 0.60)
+    cand = (sat < 0.50) & (mx > 0.55) & (mx < 0.985) & (mn > 0.16) & (chroma_lab < 42.0) & (grad_n < 0.60)
     # Never use clipped channels, dark noisy shadows or neon-bright edges as white-balance evidence.
     cand &= (r > 0.06) & (r < 0.985) & (g > 0.06) & (g < 0.985) & (b > 0.06) & (b < 0.985)
     # Exclude foliage/cyan/green, saturated blue sky-like colour, red/magenta objects and skin/wood/earth hues.
@@ -555,6 +561,9 @@ def analyze_source(
     any_channel_low = float(((ch["r"] <= lo_thr) | (ch["g"] <= lo_thr) | (ch["b"] <= lo_thr)).mean())
     highlight_blown = float((L >= 97.0).mean())
     shadow_crushed = float((L <= 3.0).mean())
+    channel_p99 = {k: float(np.percentile(ch[k], 99.0)) for k in ("r", "g", "b")}
+    channel_p995 = {k: float(np.percentile(ch[k], 99.5)) for k in ("r", "g", "b")}
+    channel_p999 = {k: float(np.percentile(ch[k], 99.9)) for k in ("r", "g", "b")}
 
     hsv = cv2.cvtColor(proxy, cv2.COLOR_BGR2HSV_FULL).astype(np.float32)
     sat = hsv[:, :, 1] / 255.0
@@ -678,6 +687,9 @@ def analyze_source(
         "clipping": {
             "channel_high": {k: _r(v, 5) for k, v in channel_high.items()},
             "channel_low": {k: _r(v, 5) for k, v in channel_low.items()},
+            "channel_p99": {k: _r(v, 4) for k, v in channel_p99.items()},
+            "channel_p995": {k: _r(v, 4) for k, v in channel_p995.items()},
+            "channel_p999": {k: _r(v, 4) for k, v in channel_p999.items()},
             "any_high": _r(any_high, 5), "any_low": _r(any_low, 5), "any_channel_low": _r(any_channel_low, 5),
             "highlight_blown": _r(highlight_blown, 5), "shadow_crushed": _r(shadow_crushed, 5),
         },
@@ -865,6 +877,25 @@ def build_enhancement_plan(report: dict, preferences: dict | None = None) -> dic
         if ev > cap:
             ev = cap
             ev_reason = "highlight headroom protected — lift capped, tones shaped instead"
+            ev_conf = 0.84
+    if ev > 0.0 and any_high >= 0.0008:
+        # Existing clipped highlights: do not add exposure unless the frame is genuinely underexposed.
+        if p50 >= 34.0:
+            ev = 0.0
+            ev_reason = "existing highlight clipping — exposure kept to avoid adding new clipping"
+        else:
+            ev = min(ev, 0.12)
+            ev_reason = "existing clipped highlights — lift limited, highlights shaped instead"
+            ev_conf = 0.84
+    # Per-channel highlight headroom: the tone shoulder can absorb only so much before a bright coloured
+    # surface (tungsten wall, sunset sky, sunlit snow) clips. Cap lift from the 99.5th percentile channel.
+    ch_peaks = clip.get("channel_p995") or clip.get("channel_p99") or {}
+    rc = max([float(v) for v in ch_peaks.values()] or [0.0])
+    if ev > 0.0 and rc > 0.45:
+        headroom_ev = max(0.0, math.log2(1.055 / rc) / 0.85)
+        if ev > headroom_ev + 0.01:
+            ev = headroom_ev
+            ev_reason = "highlight headroom protected — exposure capped from channel percentiles"
             ev_conf = 0.84
     ev = round(_clamp(ev, 0.0, 1.05) / 0.05) * 0.05
     if abs(ev) < 0.025:

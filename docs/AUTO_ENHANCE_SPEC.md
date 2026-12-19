@@ -1,7 +1,9 @@
 # One-click Auto Enhance — product and engineering specification
 
-**Status:** Proposed for v1.2 · **Scope:** local, deterministic, non-generative photo correction  
-**Related:** GitHub issues #8 and #9; existing issues #1, #4 and #6
+**Status:** Implemented for v1.2 · Auto Enhance engine `1.0.0` · **Scope:** local, deterministic, non-generative photo correction  
+**Related:** GitHub issues #8 and #9; existing issues #1, #4, #6 and #10
+
+> **Implementation status (2026-12-19, v1.2):** shipped on `feat/v1.2-auto-enhance`. Core engine `rastergator/engine/auto_enhance.py`, service/cache/lifecycle `rastergator/enhance_service.py`, API routes `/api/projects/{pid}/enhance/{analyze,apply,wb-pick}` + `DELETE /enhance`, explicit Pydantic schemas, top-bar Auto Enhance, right/inline status cards, analysis modal, neutral picker, ON-by-default import preference with retry, and undo/redo-synced metadata. Evidence: `tests/test_auto_enhance.py`, `tests/test_auto_enhance_api.py`, `tests/test_auto_enhance_quality.py`, 6 Playwright flows, [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md), baseline JSON and 100% crop review. The audit below records the pre-v1.2 (1.1) baseline the design started from.
 
 ## Product promise
 

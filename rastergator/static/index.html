@@ -28,6 +28,7 @@
         <button class="btn ghost cmd-open" id="btn-palette" type="button" title="Command palette (Ctrl+K)" aria-label="Open command palette" aria-haspopup="dialog"></button>
         <button class="btn ghost" id="btn-import" type="button" title="Open another photo (replaces current project)" aria-label="Open photo"></button>
         <button class="btn ghost" id="btn-recent" type="button" title="Recent projects" data-align="left" aria-label="Recent projects" aria-haspopup="true"></button>
+        <button class="btn soft ae-top-btn" id="btn-auto-enhance" type="button" title="Auto Enhance — one reversible layer, calibrated to the original" aria-label="Auto Enhance" disabled></button>
         <span class="sep"></span>
         <button class="icon-btn" id="btn-undo" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled></button>
         <button class="icon-btn" id="btn-redo" type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled></button>
@@ -36,12 +37,14 @@
         <button class="btn quiet" id="btn-compare" type="button" title="Before / after split (/)" aria-label="Before and after split" aria-pressed="false"></button>
         <button class="btn quiet" id="btn-focus" type="button" title="Calm Focus mode (F)" aria-label="Calm Focus mode" aria-pressed="false"></button>
         <button class="btn quiet" id="btn-theme" type="button" title="Choose an appearance theme" aria-label="Appearance themes" aria-haspopup="true"></button>
+        <button class="btn quiet" id="btn-prefs" type="button" title="Preferences" aria-label="Preferences" aria-haspopup="true"></button>
         <button class="icon-btn" id="btn-help" type="button" title="Shortcuts &amp; about" aria-label="Shortcuts and about" aria-haspopup="true"></button>
         <button class="btn primary" id="btn-export" type="button" title="Export the finished photo (Ctrl+E)" aria-label="Export photo" disabled></button>
       </div>
 
       <div id="pop-recent" class="popover hidden" role="dialog" aria-label="Recent projects"></div>
       <div id="pop-theme" class="popover theme-pop hidden" role="dialog" aria-label="Appearance themes"></div>
+      <div id="pop-prefs" class="popover theme-pop hidden" role="dialog" aria-label="Preferences"></div>
       <div id="pop-help" class="popover help-pop hidden" role="dialog" aria-label="Help"></div>
     </header>
 
@@ -103,6 +106,10 @@
       </section>
 
       <aside class="panel right-panel" id="right-panel" aria-label="Inspector">
+        <section class="card ae-card" id="ae-card" aria-label="Auto Enhance"></section>
+
+        <section class="card scopes-card" id="scopes-card" aria-label="Scopes"></section>
+
         <section class="card hist-card">
           <div class="card-head"><h3>Histogram</h3><span class="mini-legend"><i class="r"></i>R<i class="g"></i>G<i class="b"></i>B</span></div>
           <canvas id="hist-canvas" width="520" height="190" aria-label="RGB histogram of the edited photo"></canvas>

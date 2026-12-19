@@ -1,6 +1,7 @@
 """FastAPI application for RasterGator — local-first, non-destructive photo editor."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -17,12 +18,17 @@ from PIL import Image
 
 from . import APP_NAME, __version__
 from .engine import adjust as adj_engine
+from .engine import auto_enhance as ae_engine
 from .engine import masks as mask_engine
 from .engine import pipeline
+from .engine import scopes as scopes_engine
 from .engine.vision import detect_objects
+from .enhance_service import (AnalysisCache, analyze_original, apply_plan_to_document, apply_white_balance_pick,
+                              find_auto_layer, reconcile_metadata_after_put, remove_auto_from_document, source_hash)
 from .native_engine import native_status
-from .models import (AutoMaskRequest, AutoRequest, BrushRequest, DemoCreate, RetouchRequest, SkyRequest,
-                     StateUpdate, new_id)
+from .models import (AutoEnhancePlan, AutoMaskRequest, AutoRequest, BrushRequest, DemoCreate, EnhanceAnalyzeRequest,
+                     EnhanceAnalyzeResponse, EnhanceApplyRequest, EnhanceApplyResponse, EnhanceRemoveResponse,
+                     EnhanceWbPickRequest, EnhanceWbPickResponse, RetouchRequest, ScopesResponse, SkyRequest, StateUpdate, new_id)
 from .store import DEMO_PATH, MAX_UPLOAD_BYTES, PKG_DIR, STATIC_DIR, ProjectStore
 
 REPO_ROOT = os.path.dirname(PKG_DIR)
@@ -116,8 +122,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     app = FastAPI(title=APP_NAME, version=__version__, docs_url="/api/docs", redoc_url=None, openapi_url="/api/openapi.json")
     store = ProjectStore(data_dir or os.environ.get("RASTERGATOR_DATA") or os.path.join(REPO_ROOT, "data"))
     cache = RenderCache()
+    analysis_cache = AnalysisCache()
     app.state.store = store
     app.state.cache = cache
+    app.state.analysis_cache = analysis_cache
 
     if os.path.isdir(os.path.join(STATIC_DIR, "assets")):
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -158,6 +166,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             "presets": adj_engine.PRESETS, "blend_modes": ["normal", "multiply", "screen", "overlay", "soft_light", "darken", "lighten", "luminosity", "color"],
             "themes": THEMES, "skies": skies, "native": native_status(),
             "limits": {"max_upload_mb": 80, "max_megapixels": 80, "preview_dim": 1400},
+            "auto_enhance": {
+                "engine_version": ae_engine.ENGINE_VERSION, "layer_id": ae_engine.AUTO_LAYER_ID,
+                "intents": list(ae_engine.INTENTS), "defaults": dict(ae_engine.DEFAULT_PREFERENCES),
+            },
             "shortcuts": [
                 {"keys": "Ctrl+K", "action": "Command palette"},
                 {"keys": "Ctrl+Z / Ctrl+Shift+Z", "action": "Undo / Redo"},
@@ -225,6 +237,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         doc["transform"] = body.transform.model_dump()
         if body.base_asset:
             doc["base_asset"] = body.base_asset
+        reconcile_metadata_after_put(doc, auto_was_explicit=("auto_enhance" in body.model_fields_set),
+                                     body_meta=(copy.deepcopy(body.auto_enhance) if body.auto_enhance is not None else None))
         store.save(doc)
         cache.clear()
         return doc
@@ -310,6 +324,169 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         else:
             hints = adj_engine.auto_tone(im)
         return {"mode": body.mode, "adjustments": hints}
+
+    # ------------------------------------------------------------------ Auto Enhance (v1.2, issue #8)
+    @app.post("/api/projects/{pid}/enhance/analyze", response_model=EnhanceAnalyzeResponse)
+    def enhance_analyze(pid: str, body: EnhanceAnalyzeRequest | None = None):
+        doc = store.get(pid)
+        body = body or EnhanceAnalyzeRequest()
+        res = analyze_original(store, pid, doc, analysis_cache)
+        plan = AutoEnhancePlan.model_validate(ae_engine.build_enhancement_plan(res["analysis"], body.preferences.model_dump()))
+        return {
+            "engine_version": ae_engine.ENGINE_VERSION,
+            "source_hash": res["source_hash"],
+            "analysis_id": res["analysis_id"],
+            "cached": bool(res.get("cached", False)),
+            "preferences": body.preferences,
+            "analysis": res["analysis"],
+            "plan": plan,
+        }
+
+    @app.post("/api/projects/{pid}/enhance/apply", response_model=EnhanceApplyResponse)
+    def enhance_apply(pid: str, body: EnhanceApplyRequest):
+        doc = store.get(pid)
+        current_hash = source_hash(store, pid, doc)
+        if body.engine_version != ae_engine.ENGINE_VERSION:
+            raise HTTPException(409, detail={
+                "code": "stale_engine_version",
+                "message": f"Analysis engine version '{body.engine_version}' is stale; current is '{ae_engine.ENGINE_VERSION}'",
+                "source_hash": current_hash, "engine_version": ae_engine.ENGINE_VERSION,
+            })
+        if body.source_hash != current_hash:
+            raise HTTPException(409, detail={
+                "code": "stale_source",
+                "message": "Analysis source hash does not match the immutable original asset; re-analyse before applying",
+                "source_hash": current_hash, "engine_version": ae_engine.ENGINE_VERSION,
+            })
+        res = analyze_original(store, pid, doc, analysis_cache)
+        if body.analysis_id and body.analysis_id != res["analysis_id"]:
+            raise HTTPException(409, detail={
+                "code": "stale_analysis",
+                "message": "Analysis id does not match the current source analysis; re-analyse before applying",
+                "source_hash": current_hash, "engine_version": ae_engine.ENGINE_VERSION,
+            })
+        plan_dict = ae_engine.build_enhancement_plan(res["analysis"], body.preferences.model_dump())
+        plan = AutoEnhancePlan.model_validate(plan_dict)
+        changed_doc, changed = apply_plan_to_document(doc, res["analysis"], plan.model_dump(), res["analysis_id"], current_hash)
+        if changed:
+            store.save(changed_doc)
+            cache.clear()
+        return {
+            "project": changed_doc, "changed": bool(changed), "layer_id": ae_engine.AUTO_LAYER_ID,
+            "analysis_id": res["analysis_id"], "engine_version": ae_engine.ENGINE_VERSION,
+            "source_hash": current_hash, "summary": plan.summary, "values": plan.values,
+        }
+
+    @app.delete("/api/projects/{pid}/enhance", response_model=EnhanceRemoveResponse)
+    def enhance_remove(pid: str):
+        doc = store.get(pid)
+        idx, layer = find_auto_layer(doc)
+        if idx is None and not isinstance(doc.get("auto_enhance"), dict):
+            return {"project": doc, "removed": False, "changed": False}
+        changed_doc, removed = remove_auto_from_document(doc)
+        if removed:
+            store.save(changed_doc)
+            cache.clear()
+        return {"project": changed_doc, "removed": bool(removed), "changed": bool(removed)}
+
+    @app.post("/api/projects/{pid}/enhance/wb-pick", response_model=EnhanceWbPickResponse)
+    def enhance_wb_pick(pid: str, body: EnhanceWbPickRequest):
+        doc = store.get(pid)
+        result = apply_white_balance_pick(
+            store, pid, doc, x=body.x, y=body.y, radius=body.radius, layer_id=body.layer_id,
+            apply=body.apply, strength=body.strength,
+        )
+        changed = bool(result.pop("changed", False))
+        if changed:
+            store.save(doc)
+            cache.clear()
+        return {**result, "project": doc}
+
+    # ------------------------------------------------------------------ photographic scopes (v1.2, issue #10)
+    @app.get("/api/projects/{pid}/scopes", response_model=ScopesResponse)
+    def project_scopes(pid: str, region: str = Query(default="image"), max_dim: int = Query(default=720, ge=320, le=1280)):
+        doc = store.get(pid)
+        region_key = (region or "image").strip()
+        extra = f"scopes:{scopes_engine.SCOPE_VERSION}:{region_key}:{max_dim}"
+        key = pid + ":" + _state_hash(doc, extra)
+        cached = cache.get(key)
+        if cached is not None:
+            return Response(content=cached, media_type="application/json", headers={"Cache-Control": "no-store", "X-RasterGator-Cache": "hit"})
+        im = pipeline.render_document(doc, store.assets_dir(pid), store.masks_dir(pid), max_dim=max_dim)
+        H, W = im.shape[:2]
+        scope_mask = None
+        coverage = 1.0
+        kind = "image"
+        label = "Whole image"
+        if region_key == "image":
+            pass
+        elif region_key == "mask:visible" or region_key.lower() == "mask:all":
+            union = np.zeros((H, W), np.uint8)
+            names = []
+            for layer in doc.get("layers", []):
+                if not layer.get("visible", True) or not layer.get("mask"):
+                    continue
+                m = store.load_mask(pid, layer.get("mask"))
+                if m is None:
+                    continue
+                if m.shape[:2] != (H, W):
+                    m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
+                union = np.maximum(union, (m > 127).astype(np.uint8) * 255)
+                names.append(layer.get("name") or layer.get("id") or "layer")
+            if not names:
+                raise HTTPException(400, "No visible layer masks are available for scope sampling")
+            scope_mask = union
+            kind = "mask"
+            label = f"All visible masks · {', '.join(names[:3])}{'…' if len(names) > 3 else ''}"
+        elif region_key.startswith("mask:"):
+            mid = region_key.split(":", 1)[1].strip()
+            m = store.load_mask(pid, mid)
+            if m is None:
+                raise HTTPException(404, "Scope mask not found")
+            if m.shape[:2] != (H, W):
+                m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
+            scope_mask = m
+            kind = "mask"
+            owner = next((l for l in doc.get("layers", []) if l.get("mask") == mid), None)
+            label = f"Mask · {owner.get('name')}" if owner else f"Mask · {mid}"
+        elif region_key.startswith("auto:"):
+            what = region_key.split(":", 1)[1].strip().lower()
+            if what == "subject":
+                scope_mask = mask_engine.mask_subject(im, feather=0.0); label = "Auto region · Subject"
+            elif what == "sky":
+                scope_mask = mask_engine.mask_sky(im, feather=0.0); label = "Auto region · Sky"
+            elif what == "skin":
+                scope_mask = mask_engine.mask_skin(im, feather=0.0); label = "Auto region · Skin"
+            elif what == "faces":
+                scope_mask, _boxes = mask_engine.mask_faces(im, feather=0.0); label = "Auto region · Faces"
+            else:
+                raise HTTPException(400, "Unknown automatic scope region (use subject, sky, skin or faces)")
+            kind = "auto_region"
+        else:
+            raise HTTPException(400, "Unknown scope region (use image, mask:<id>, mask:visible or auto:<subject|sky|skin|faces>)")
+        if scope_mask is not None:
+            mb = scope_mask > 127
+            coverage = float(mb.mean())
+            if coverage <= 0.0005:
+                raise HTTPException(400, "Selected scope region is empty — choose a different region")
+        data = scopes_engine.compute_scopes(im, scope_mask if scope_mask is not None else None)
+        payload = {
+            "scope_version": scopes_engine.SCOPE_VERSION,
+            "engine_version": data["engine_version"],
+            "source_space": scopes_engine.SCOPE_SOURCE_SPACE,
+            "colour_space": data["colour_space"],
+            "source_note": data["source_note"],
+            "image": {"width": int(W), "height": int(H), "render_max_dim": int(max_dim)},
+            "region": {"key": region_key, "kind": kind, "label": label, "coverage": round(coverage, 5)},
+            "sample_count": data["sample_count"],
+            "waveform": data["waveform"],
+            "parade": data["parade"],
+            "vectorscope": data["vectorscope"],
+            "stats": data["stats"],
+        }
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        cache.put(key, body)
+        return Response(content=body, media_type="application/json", headers={"Cache-Control": "no-store", "X-RasterGator-Cache": "miss"})
 
     @app.post("/api/projects/{pid}/detect")
     def detect(pid: str):

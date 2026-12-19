@@ -48,7 +48,8 @@ RasterGator is a local-first, non-destructive photo editor. The frontend is a sm
 ```
 rastergator/
   app.py                 FastAPI app factory, all HTTP routes, render cache, asset validation
-  models.py              Pydantic request models (Layer, Transform, StateUpdate, tool requests)
+  models.py              Pydantic request/response models (Layer, StateUpdate, AutoEnhance*, ScopesResponse, tool requests)
+  enhance_service.py     source hashing, analysis LRU cache, auto layer/metadata lifecycle, neutral WB picker
   store.py               ProjectStore: project directories, atomic JSON, assets, masks, thumbnails
   native_engine.py       optional C++ extension loader, status, failure fallback reporting
   __main__.py            `python -m rastergator` launcher (port/host/data/browser flags)
@@ -57,6 +58,8 @@ rastergator/
     vision.py            YOLOv8n ONNX inference + NMS, saliency map (OpenCV contrib)
     masks.py             sky / subject / background / skin / faces / object masks, brush stroke engine
     pipeline.py          blend modes, layer compositing, sky replacement, transforms, histogram
+    auto_enhance.py      calibrated Auto Enhance: analysis report, confidence-gated plan, audit decisions, plan apply
+    scopes.py            pure luma waveform, RGB parade, Cb/Cr vectorscope (normalised grids, no pixel mutation)
   static/
     index.html           SPA shell and semantic markup
     css/app.css          6 themes + layout + responsive rules
@@ -76,18 +79,29 @@ native/
 scripts/
   make_assets.py         procedurally generates the synthetic demo landscape
   make_skies.py          procedurally generates the synthetic sky plates
-  benchmark_native.py    Python reference vs C++17 micro-benchmark
+  make_quality_fixtures.py      deterministic CC0 photo-quality fixture generator (22 synthetic + 6 real CC0)
+  evaluate_quality_corpus.py    baseline metrics, before/after images, human 100% crop review sheets
+  benchmark_native.py    Python reference vs C++17 micro-benchmark (incl. Auto Enhance + scopes)
 tests/
   conftest.py            fixtures (app, client, demo project, synthetic images)
   test_adjust.py         adjustments, presets, auto tone/WB, reference matching
   test_masks.py          every mask algorithm + brush stroke math + demo helpers
   test_store.py          persistence, atomic writes, assets, masks, validation, EXIF/RGBA
   test_api.py            HTTP contract, rendering, export, transforms, tools, security checks
+  test_auto_enhance.py         pure engine: analysis determinism, planning, confidence/abstention, bounds
+  test_auto_enhance_api.py     analyze/apply/idempotence/replace/remove/PUT metadata/stale source/WB picker
+  test_auto_enhance_quality.py 28-fixture photographic-fidelity gates + provenance/provenance checks
+  test_scopes.py               waveform/parade/vectorscope engine + scopes API/cache/region sampling
   test_native.py         C++ vs Python parity + dispatch (skipped automatically when not built)
-  e2e/test_ui_playwright.py  optional browser flows (RG_E2E=1): desktop, layer drag, mobile
+  fixtures/photo_quality/      28 CC0 fixtures + manifest.json (purpose, provenance, licence, SHA-256)
+  e2e/test_ui_playwright.py  optional browser flows (RG_E2E=1): desktop, layer drag, mobile, Auto Enhance, failure/retry, scopes
 docs/
   RESEARCH.md            design research and citations
   ARCHITECTURE.md        this file
+  AUTO_ENHANCE_SPEC.md   product/engineering contract for v1.2 Auto Enhance
+  IMAGE_QUALITY_BENCHMARKS.md  measured corpus baseline, thresholds, 100% crop review, native profile
+  auto_enhance_baseline_v1.2.json  machine-readable analysis/plan/metrics baseline (28 fixtures)
+  review/v1.2/           before/after review sheets and native-pixel 100% crop sheet
 ```
 
 ## 3. Data model
@@ -138,6 +152,8 @@ Masks are 8-bit grayscale PNGs at the project's native canvas resolution (white 
 
 `source` (size metadata) is still written for compatibility with early documents, but `canvas` is authoritative.
 
+When Auto Enhance has been applied, the document also carries `auto_enhance` metadata: `schema`, `layer_id`, `engine_version`, `source_hash` (SHA-256 of immutable `source.png` bytes), `analysis_id`, `analyzed_at`, `applied_at`, `intent`, `amount`, `preferences`, `summary`, per-decision `confidence`, `abstentions`, `protections`, compact `analysis` report, `plan`, `current_values`, `manual_edited`, optional `wb_picks`, and `source_space`. No image arrays are stored there. The single fixed-id adjustment layer `auto_enhance` carries the editable slider values plus a small provenance marker (`engine_version`, `source_hash`, `analysis_id`, `intent`, `amount`). Analysis is cached in an LRU keyed by `source_hash + engine_version + options`, never by project id.
+
 ### Layers
 
 Layers are evaluated bottom → top in array order (the SPA shows the list reversed, top first).
@@ -148,6 +164,7 @@ Layers are evaluated bottom → top in array order (the SPA shows the list rever
 | `sky` | `sky_asset` (`builtin:<file>` or `asset:sky_*.jpg`), `sky_strength` 0–100, `sky_feather` 0–12, `sky_flip` | `sky_replace` with the layer mask (if no mask, full frame), then optional blend mode. |
 | `image` | `image_asset` (`asset:overlay_*.png`), mask, opacity, blend_mode | Resized overlay RGBA; alpha = overlay alpha × mask × opacity. |
 | any + `reference_asset` | `reference_asset`, `reference_strength` in `adjustments` | CIELAB statistics match toward the reference; treated as an adjustment layer. |
+| adjustment with id `auto_enhance` | standard slider values + optional `auto_enhance` provenance marker | The v1.2 Auto Enhance layer. There is at most one, inserted at index 1 above Base Grade and below user layers. Re-apply replaces it in place; DELETE removes only it. PUT edits to its sliders update `auto_enhance.current_values` and set `manual_edited`; omitting the layer or sending `auto_enhance: null` clears the record. |
 
 ### Raster conventions
 
@@ -200,7 +217,34 @@ Automatic masks are computed on a work copy whose longest side is at most 800 px
 - Applies `apply_transform` at the end: optional normalised crop, then 90° rotation steps, then flips.
 - `histogram_data(bgr, bins=64)` returns 64-bin `r`, `g`, `b` and Lab `l` arrays from a downscaled copy.
 
-### 4.5 Project persistence — `store.py`
+### 4.5 Auto Enhance - `engine/auto_enhance.py` + `enhance_service.py`
+
+`ENGINE_VERSION = "1.0.0"`, `AUTO_LAYER_ID = "auto_enhance"`. Pure functions are deterministic and never mutate input arrays:
+
+- `analyze_source(image_bgr, metadata=None, cached_regions=None, options=None, *, return_masks=False, source_hash=None)` decodes an 8-bit BGR working copy and runs analysis on a proxy (default long edge 1024; region detectors on a ≤512 proxy). It returns `luminance` (robust p1…p99, p50/median, dynamic range, dark/bright fractions, top/centre bands), `clipping` (per-channel fractions at ≥98%/≤2%, per-channel p99/p99.5/p99.9, highlight/shadow fractions), `color` (Lab means/std, chroma percentiles, saturation, 12-bin chroma-weighted hue profile, warm/cool fractions), `scenes` (soft 0–1 cues: backlit, low/high key, snow-like, low-contrast/fog/overcast, monochrome, saturated, night/neon, warm/cool/golden mood, mixed lighting), `neutral` (candidate count/coverage, RGB mean, consistency, spatial occupancy, mixed likelihood, confidence, suggested temperature/tint, reason), `regions` (faces, skin protected/confidence/coverage, sky, subject, background, protection; masks kept proxy-sized), `detail` (Laplacian variance, edge/high-pass energy, robust noise estimate, fine-detail p98, protected skin fraction), `metadata` (8-bit sRGB source note; JPEG white balance baked; RAW/HDR/ICC pending #6), and `warnings`. Floating-point `source_hash` defaults to SHA-256 of raw proxy pixels; the API passes the original asset's SHA-256.
+- **Neutral candidates** are mid/bright, unclipped, reasonably smooth pixels (max channel > 0.55 and < 0.985, min > 0.16, saturation < 0.50, Lab chroma < 42, low Sobel-gradient percentile) excluding green/cyan foliage hues, strong blue sky, strong red/magenta, skin/warm-earth Lab shape (`a* > 7.2` with `b* < 2.2·a* + 2` rejected), clear-blue pixels inside the sky matte, clipped channels and protected skin (dilated 11×11). Criteria are deterministic and conservative; grey-world averaging is not used.
+- **White-balance estimate** uses the 10–90% core RGB means and solves the inverse of `adjust.py`'s pre-Lab multipliers: `r' = r(1+0.20T+0.04t)`, `g' = g(1−0.12t)`, `b' = b(1−0.20T+0.04t)`: `T = −(ln(r/g) − ln(b/g))/0.40`, `t = −(ln(r/g) + ln(b/g))/0.32`, bounded to temp ±82 / tint ±48 in the report. Confidence combines coverage, trimmed RGB consistency, 4×4-grid occupancy, mixed-light likelihood (chroma IQR and left/right/top/bottom half disagreement), and a coverage penalty below 0.6% so a few dirty night pixels cannot masquerade as a neutral card. Typical saturated/skin/sky/neon/mixed scenes fall below the confidence gate or flag mixed light.
+- `build_enhancement_plan(report, preferences)` validates `preferences` (`intent` natural/balanced/vivid, `amount` 0–100, booleans, `preserve_texture` must stay true, unknown keys rejected at the API), and produces 18 audit decisions (17 slider keys + `tone_curve`) with `base_value`, scaled `value`, `reason`, `confidence`, `status` (`applied`/`abstained`/`neutral`), `protection`, plus a ≤200-char summary, abstentions, protections and regional notes. Calibration highlights:
+  - **Exposure:** lift-only (0–0.95 EV, never darkens), target is scene-aware (night/neon ~20 L*, low-key ~28, backlit ~44, high-key/snow unchanged, colourful outdoor ~43, normal ~46); only lifts when p50 is below target; caps for backlit/high-key/night moods; existing highlight clipping blocks/deeply caps lift; per-channel 99.5th-percentile headroom caps EV via `log2(1.055 / p99.5) / 0.85`; no fixed middle-grey median.
+  - **Highlights/shadows/contrast/whites/blacks:** highlights protect p95/highlight clipping (up to −20, halved for high-key/snow); shadows open p10 deficits up to 18 (dark low-key/night ×0.35, high-key ×0.20, backlit adds up to ~7 and is capped ≤7 when p50 ≥72); contrast only for measurably flat frames (+0–7); whites/blacks tiny point refinements (≤2) only outside high/low-key moods.
+  - **White balance:** confidence ≥0.50 required; mixed likelihood ≥0.48 (or >0.30 with confidence <0.70) abstains; strong confident neutrals in a moody scene are corrected cautiously (×0.72) while weaker evidence leaves mood intact; snow/high-key ×0.55; low-key/backlit/night ×0.55; auto tint is gentler than temperature (×0.60, capped ±14, temp capped ±65); values below ±2 snap to neutral.
+  - **Colour:** saturation/vibrance only when chroma is underdeveloped (`(26 − mean_chroma)/18`), bounded natural 6 / balanced 9 / vivid 13, capped for skin protection (natural ≤4.5, balanced 7, vivid 10) and reduced for snow/high-key/fog/overcast/backlit; saturation natural 0, balanced/vivid ≤4 with skin cap; monochrome, saturated, night/neon abstain.
+  - **Protections:** texture/fine detail faders (`clarity`, `dehaze`, `sharpen`, `noise_reduction`, `grain`, `fade`, `vignette`) are always 0/abstained. Skin protection uses faces + skin-toned pixels within a face dilation, or a conservative no-face fallback (chromatic Lab `a*`/`b*` filtering, sky/centre/subject support, close-up macro gate) and only produces global caps/abstention — never a hard-edged regional rewrite or independent region histogram normalisation. `regional.skin_regions_protected` records whether caps were active.
+  - **Amount/intent:** amount scales every slider toward neutral (exposure rounded to 0.05 EV; 0 is exact identity); intent changes colour intensity/contrast modestly while preserving all protections.
+- `apply_enhancement_plan(image_bgr, plan, masks=None)` is the pure fixture/benchmark helper: it renders plan values through the standard adjustment engine. In the live app the plan becomes the editable `auto_enhance` adjustment layer so previews, masks, export, undo/redo and native dispatch use the normal `render_document` path.
+- `enhance_service.py` holds `AnalysisCache` (LRU 24, key = SHA-256 of `{source_hash, engine_version, options}`), `source_hash()` of immutable `source_asset` bytes, `analyze_original()` (returns report, analysis id, cached flag), `apply_plan_to_document()` (single fixed-id layer at index 1, preserves user layers/order, idempotent when values+prefs+metadata already match; never writes on failure), `remove_auto_from_document()` and `reconcile_metadata_after_put()`.
+- **WB picker** (`apply_white_balance_pick`): samples the current render (≤1400 px) around normalized x/y with a radius relative to the short side, validates brightness/saturation/chroma/clipping/spread, estimates an incremental `(temperature, tint)` delta using the same inverse multipliers, and updates the selected adjustment layer (Auto Enhance layer if present, otherwise Base Grade) only when `apply=true`; updates `auto_enhance.current_values`, `manual_edited` and `wb_picks` when targeting the auto layer. `apply=false` returns a suggestion without mutation. Strongly coloured/clipped/textured patches are rejected with 400.
+
+### 4.6 Scopes - `engine/scopes.py`
+
+`compute_scopes(image_bgr, mask=None, *, waveform_cols=128, waveform_rows=40, vectorscope_bins=72)` returns deterministic, normalised 0–1 grids over the current render or a labelled mask region:
+
+- **Luma waveform:** Rec.709 luma (`0.2126R + 0.7152G + 0.0722B`) binned by image column and luma level; row 0 = highlights. Normalised by its own maximum.
+- **RGB parade:** the same spatial/luma binning per R, G and B channel, normalised by one shared maximum so relative channel levels remain comparable.
+- **Vectorscope:** Cb (x, 0–255) vs Cr (y, bottom→top, row 0 = red/high Cr) density from `cv2.COLOR_BGR2YCrCb`; no universal skin-tone line or target boxes (graticule is neutral crosshair + chroma rings only).
+- **Stats:** sample count, luma mean/p5/p50/p95/min/max, mean RGB, channel-high clip fraction, low-clip fraction. Colour space is always labelled `8-bit sRGB (IEC 61966-2-1)` with the baked-JPEG-WB note; the input array is never mutated.
+
+### 4.7 Project persistence — `store.py`
 
 - `ProjectStore(data_dir)` stores projects under `data_dir/projects/`.
 - IDs are 16 lowercase hex characters; all id lookups validate with a regex. Mask ids are validated against `[A-Za-z0-9_-]{1,64}.png`, so URL segments cannot escape `masks/`.
@@ -208,7 +252,7 @@ Automatic masks are computed on a work copy whose longest side is at most 800 px
 - `add_asset_bytes` validates uploads (JPEG/WEBP re-encoded with Pillow so metadata is dropped; PNG kept byte-for-byte after verifying Pillow can decode it).
 - Limits: 80 MB upload, 80 MP decoded image, 16 px minimum side.
 
-### 4.6 Native C++17 acceleration (optional, built with Visual Studio)
+### 4.8 Native C++17 acceleration (optional, built with Visual Studio)
 
 `rastergator/native_engine.py` tries `from . import _native` at import time unless `RASTERGATOR_NATIVE` is `0/false/off`. When available:
 
@@ -249,7 +293,7 @@ All endpoints are served by `rastergator.app:create_app`. Errors are JSON `{"det
 | `POST /api/projects` | Multipart `file` (+ optional `name`) → decode, validate, save, return project (201). |
 | `POST /api/projects/demo` | Create a project from the bundled synthetic demo valley (201). |
 | `GET /api/projects/{pid}` | Full project document. |
-| `PUT /api/projects/{pid}` | Save `StateUpdate` (`layers`, `selected_layer`, `transform`, `name`, optional `base_asset`). Validates unique layer ids, non-empty layers, and that every `base_asset`, non-builtin `sky_asset`, `reference_asset` and `image_asset` exists inside the project's own assets folder. |
+| `PUT /api/projects/{pid}` | Save `StateUpdate` (`layers`, `selected_layer`, `transform`, `name`, optional `base_asset`, optional `auto_enhance`). Validates unique layer ids, non-empty layers, and that every `base_asset`, non-builtin `sky_asset`, `reference_asset` and `image_asset` exists inside the project's own assets folder. Auto Enhance metadata reconciliation: layer absent → record removed; field omitted → record kept and `current_values`/`manual_edited` refreshed from the layer; `auto_enhance: null` → record cleared and the layer becomes ordinary; explicit record → stored. |
 | `DELETE /api/projects/{pid}` | Remove the project directory. |
 | `GET /api/projects/{pid}/thumb` | Cached/generated JPEG thumbnail. |
 | `GET /api/projects/{pid}/render?max_dim&format&quality` | Render preview/result; cached in memory by state hash. Returns `X-RasterGator-State`. |
@@ -258,7 +302,12 @@ All endpoints are served by `rastergator.app:create_app`. Errors are JSON `{"det
 | `GET /api/projects/{pid}/export?format&quality` | Full-resolution export as `jpeg`/`png`/`webp` with `Content-Disposition` attachment named `<project>_rastergator.<ext>`. |
 | `GET /api/projects/{pid}/assets/{name}` | Serve one project asset (basename-checked). |
 | `GET /api/projects/{pid}/masks/{mask_id}` | Serve one grayscale mask PNG. |
-| `POST /api/projects/{pid}/auto` | `{mode: "tone"\|"wb", layer_id}` → suggested adjustments; does not modify the project. |
+| `POST /api/projects/{pid}/auto` | `{mode: "tone"\|"wb", layer_id}` → suggested adjustments (expert quick tools preserved); does not modify the project. |
+| `POST /api/projects/{pid}/enhance/analyze` | `{preferences?}` → `EnhanceAnalyzeResponse`: `engine_version`, `source_hash` (immutable original), `analysis_id`, `cached`, validated preferences, full analysis report and explicit `plan` (`AutoEnhancePlan` with 17 values + tone curve and 18 `AutoEnhanceDecision`s). Never mutates the project; cached in the analysis LRU by source hash + engine + options. |
+| `POST /api/projects/{pid}/enhance/apply` | `EnhanceApplyRequest` (`source_hash`, `engine_version`, optional `analysis_id`, preferences) → 409 `stale_source` / `stale_engine_version` / `stale_analysis` on mismatch; otherwise atomically adds/replaces the single `auto_enhance` layer at index 1 and versioned metadata. Idempotent: unchanged re-apply returns `changed:false` without writing. `EnhanceApplyResponse`. |
+| `DELETE /api/projects/{pid}/enhance` | Remove only the `auto_enhance` layer and its metadata, preserving Base Grade, user layers and transforms; idempotent (`removed:false, changed:false`). `EnhanceRemoveResponse`. |
+| `POST /api/projects/{pid}/enhance/wb-pick` | `EnhanceWbPickRequest` (`x`,`y` normalised, `radius`, optional `layer_id`, `apply`, `strength`) → samples the current render patch, rejects too-dark/colourful/clipped/textured samples (400), computes an incremental temperature/tint delta and optionally updates the target adjustment layer; `EnhanceWbPickResponse` with sample stats, delta, values and project. |
+| `GET /api/projects/{pid}/scopes?region&max_dim` | `ScopesResponse`: luma waveform, RGB parade, Cb/Cr vectorscope density grids, stats, `region` (`key`,`kind`,`label`,`coverage`), explicit 8-bit sRGB labels. `region` = `image` (default), `mask:<mask_id>`, `mask:visible`, or `auto:subject|sky|skin|faces`; empty masks return 400, unknown masks 404. Cached in the render cache by render state hash + scope engine + region + max_dim (`X-RasterGator-Cache: hit/miss`); pixels/project never change. |
 | `POST /api/projects/{pid}/detect` | YOLOv8n detection on the current render → `{detections, width, height}`. |
 | `POST /api/projects/{pid}/mask/auto` | `{kind, layer_id, feather, box?}` for `sky`, `subject`, `background`, `skin`, `faces`, `object` → `{project, mask_id, mask_url, covers, boxes}`; sets `layer.mask`, `selected_layer`, and records `ai.last_auto_mask`. |
 | `POST /api/projects/{pid}/mask/brush` | `{layer_id, mask_id?, strokes, feather}` → new `brush_*` mask combined with the previous one; returns `{project, mask_id, mask_url}`. |
@@ -272,7 +321,7 @@ Request models live in `models.py`; the state update schema only allows `normal`
 
 ### Render cache
 
-`RenderCache` is an in-process `OrderedDict` holding up to 40 preview byte buffers keyed by `pid:sha1(base_asset, layers, transform, canvas, extra)`; any `PUT` or tool mutation clears it. The HTTP layer still sets `Cache-Control: no-store` so the browser always asks the server, which then answers from memory in microseconds when nothing changed.
+`RenderCache` is an in-process `OrderedDict` holding up to 40 preview byte buffers keyed by `pid:sha1(base_asset, layers, transform, canvas, extra)`; any `PUT` or tool mutation clears it. Scope JSON responses share this cache (`extra = scopes:<version>:<region>:<max_dim>`), so they are cached per render hash and report `X-RasterGator-Cache`. Analysis reports use the separate `AnalysisCache` keyed only by original source hash + engine version + analysis options (shared across projects with identical source bytes). The HTTP layer still sets `Cache-Control: no-store` so the browser always asks the server, which then answers from memory in microseconds when nothing changed.
 
 ## 6. Frontend
 
@@ -280,7 +329,7 @@ Request models live in `models.py`; the state update schema only allows `normal`
 
 ### Command palette (Ctrl+K / ⌘K)
 
-`commandCatalog()` builds about 28 commands from current state: File (open, demo, save, export), Go to (six tool tabs), Edit (undo/redo, auto tone/WB, add adjustment/overlay, detect objects), View (split compare, Calm Focus, fit, reduce motion), Theme (all six themes with swatch) and Help. Each command carries a title, plain-language hint, icon and lowercase keyword string. `filterCommands(query)` tokenises whitespace-separated terms (AND match) and boosts exact/prefix title matches; results are grouped in the DOM and capped at 40. `openPalette()` focuses and selects the input synchronously so fast typing right after `Ctrl+K` never loses characters. Arrow keys/Home/End move the active `aria-activedescendant` option, Enter runs it (after closing the palette), Escape closes, and the backdrop click closes. Commands that change the workspace call the same functions as the visible UI (`openTab`, `handleAction`, `applyTheme`, `setFocus`, `toggleCompare`, `resetView`, `undo/redo`) so behaviour stays consistent.
+`commandCatalog()` builds commands from current state: File (open, demo, save, export), Go to (six tool tabs), Edit (undo/redo, Auto Enhance + re-analyse/pick-neutral/analysis/remove when applied, auto tone/WB, add adjustment/overlay, detect objects), View (scopes, split compare, Calm Focus, fit, reduce motion), Preferences (open; toggle auto-enhance on import), Theme (all six themes with swatch) and Help. Each command carries a title, plain-language hint, icon and lowercase keyword string. `filterCommands(query)` tokenises whitespace-separated terms (AND match) and boosts exact/prefix title matches; results are grouped in the DOM and capped at 40. `openPalette()` focuses and selects the input synchronously so fast typing right after `Ctrl+K` never loses characters. Arrow keys/Home/End move the active `aria-activedescendant` option, Enter runs it (after closing the palette), Escape closes, and the backdrop click closes. Commands that change the workspace call the same functions as the visible UI (`openTab`, `handleAction`, `applyTheme`, `setFocus`, `toggleCompare`, `resetView`, `undo/redo`) so behaviour stays consistent.
 
 ### Layer drag-and-drop reorder
 
@@ -297,15 +346,23 @@ The stage sets `touch-action: none` and tracks active touch pointers in `ui.touc
 ### State and history
 
 - `state` mirrors the backend project document. `ui` holds ephemeral view state (selected tab/tool, zoom/pan, compare mode, brush size, detections, theme-independent caches).
-- `history` / `redoStack` hold JSON snapshots of `{layers, selected_layer, transform, base_asset}` (max 45). A snapshot is pushed before every mutating action and once per slider drag (`ui.activeSlider`/`ui.activeProp` track the active control). Undo restores the snapshot and immediately saves through the normal autosave path. Tool-created layers/masks arrive as a complete server document, so undo also restores the previous `mask_id` and `base_asset`.
+- `history` / `redoStack` hold JSON snapshots of `{layers, selected_layer, transform, base_asset, auto_enhance}` (max 45). A snapshot is pushed before every mutating action and once per slider drag (`ui.activeSlider`/`ui.activeProp` track the active control). Undo/redo restores the snapshot, marks `pendingSync` and immediately saves through the normal autosave path (including sending `auto_enhance` so server metadata follows the restored layer state). Tool-created layers/masks arrive as a complete server document, so undo also restores the previous `mask_id` and `base_asset`; Auto Enhance apply/remove/re-analyse/picker responses are adopted as complete documents.
 - Undo history is in-memory per browser tab; after a reload the project is intact but the undo stack starts fresh (the original is still preserved as `original_asset`).
+
+### Auto Enhance, preferences and scopes UI
+
+- **Top bar & inline/right cards:** a visible **Auto Enhance** button (one-click apply/re-analyse) sits beside Open/Recent; disabled with no project. Both `#ae-card` in the right inspector and an inline card at the top of Adjust render the current status (`Applied`/`Edited`), one-line summary, Amount 0–100 %, Natural/Balanced/Vivid intent buttons, Preserve scene mood and Protect faces & skin checkboxes, a locked Preserve texture & detail checkbox, Re-analyse, Pick neutral, Show analysis and Remove. Controls are disabled while `ui.aeBusy`; Amount uses `change` (release) so only Intent/pref/amount changes re-plan. A stale/guarded request cannot adopt into another project (`ui.aeSeq` + project id).
+- **Import preference:** `localStorage['rg-auto-enhance-new']` is ON unless explicitly `'0'` (Preferences popover accessed from Prefs button or palette). `createFromFile()` (user imports only) runs `runImportAutoEnhance()` once after `finishNewProject`; demo, reopen, reference, sky, overlay and project switch never auto-run. Failures pop the provisional history snapshot, leave the project as a base-only document, and show an error toast with a **Retry** action. The applied layer is undoable with one Ctrl+Z.
+- **Analysis modal:** Show analysis reads `state.auto_enhance` and displays engine/source-space badges, scene cues, luminance/clipping/colour cards, neutral evidence/mixed lighting, faces/skin/sky/subject coverage, protections, abstentions and all 18 decisions with proposed value/status/confidence/reason.
+- **Neutral picker:** Pick neutral toggles `ui.aePick`; the stage uses a crosshair hint and the next in-image click calls `/enhance/wb-pick` (default 0.03 radius). Esc cancels. Success marks the auto layer manually edited (or updates Base Grade when no auto layer), pushes one undo snapshot and refreshes preview/histogram/scopes.
+- **Scopes card/modal:** the right inspector's collapsible-style Scopes card shows Waveform / RGB parade / Vectorscope tabs, a labelled sampling-region select (whole image, visible mask(s), per-layer mask, auto subject/sky/skin/faces), a canvas, region coverage + luma/clip footer and an explicit `8-bit sRGB` source label; the expand button or palette **Show scopes** opens the same controls in a larger modal for narrow screens/phones. Canvas drawing is dependency-free `ImageData` density plotting with neutral graticule and **no universal skin-tone target line**.
 
 ### Autosave, previews and races
 
 - `scheduleSync(delay)` marks the save pill "Saving…", sets `pendingSync`, and starts one timer if none is running. `runSync()` serialises saves: if a save is in flight, the loop runs another pass as soon as it finishes. A flush (`flushSync`) runs before opening or importing another project, and `beforeunload`/`visibilitychange` send a keepalive `PUT` for pending edits.
 - `loadPreview()` increments a sequence number so stale image responses are discarded; previews are fetched as blobs, decoded with `createImageBitmap` and drawn on the stage canvas. Renders for an in-flight sequence can be cancelled by newer edits.
 - Server tools that return a document (`mask/auto`, `mask/brush`, sky, reference, overlay, retouch) go through `adoptDoc(res.project, {preserveView: true})`. This keeps the user's current layer selection unless the server added a brand-new layer (sky/reference/overlay).
-- `loadHistogram()` updates the right-panel canvas and exposure strip.
+- `loadHistogram()` updates the right-panel canvas and exposure strip. `loadPreview()` also schedules `loadScopes()` (one request per region, ignored if project/sequence/region are stale); scope responses are cached server-side per render hash.
 
 ### Stage rendering
 
@@ -324,12 +381,13 @@ Compare mode draws the original preview on the left and the edited preview clipp
 
 ### Panels
 
-- **Adjust** — Auto tone, Auto white balance, Reset; tone curve select; collapsible Light/Colour/Detail/Finish slider groups (double-click a label to reset one slider; `modified` rows highlight); Frame controls (rotate 90°, flips, centre crop presets computed for the current rotation, reset). For reference layers the panel switches to a Match strength slider and reference thumbnail. For sky/image layers it points to Layers.
+- **Adjust** — Auto Enhance inline card, Auto tone, Auto white balance, Reset; tone curve select; collapsible Light/Colour/Detail/Finish slider groups (double-click a label to reset one slider; `modified` rows highlight); Frame controls (rotate 90°, flips, centre crop presets computed for the current rotation, reset). For reference layers the panel switches to a Match strength slider and reference thumbnail. For sky/image layers it points to Layers.
 - **Layers** — quick add buttons; top→bottom layer cards with visibility toggle, type icon, tags (Sky, Overlay, Reference, Mask), opacity % badge, duplicate; selected-layer properties (name, opacity, blend mode, sky strength/feather/flip, reference strength, mask card with thumbnail and Remove, move up/down, duplicate, delete; base cannot be deleted).
 - **Masks** — six auto selection buttons with plain-language subtitles; mask overlay toggle and feather slider; detected-object chips + Clear (when detections exist); tool segmented control (Select/Mask/Heal); brush mode add/subtract, size and hardness; current mask preview.
 - **Looks** — eight preset cards with swatches; applies to the selected adjustment layer (or Base Grade).
 - **Sky** — next-sky strength/feather/mirror settings; bundled synthetic sky cards; custom sky upload; list of existing sky layers to select.
 - **Tone ref** — upload reference button; saved reference layers with thumbnails, strength/mask summary, select/delete.
+- **Right inspector** — Auto Enhance card, Scopes card, Histogram, Photo facts, Calm brief and Quick keys. On phones the right inspector is hidden; Auto Enhance stays available via toolbar, Adjust inline card, palette and analysis modal; Scopes stays available via palette/modal.
 
 ### Themes, Fluent surfaces and responsive CSS
 
@@ -366,10 +424,10 @@ Known limitations:
 
 ## 8. Testing and CI
 
-- `python -m pytest -q` runs the backend suite in forced/automatic mode. Without the native extension it is **39 passed, 28 skipped** (~11 s): 38 core tests plus the `/api/meta` native-status test; the 27 parity/dispatch tests in `tests/test_native.py` skip automatically. The core suite covers adjustments and colour maths, every mask algorithm on synthetic images plus the bundled demo, the store (atomic saves, masks, assets, EXIF/RGBA, limits, path safety), and the HTTP API end to end (lifecycle, validation, blending, caching, transforms, export formats, auto helpers, detection, masks, brush, retouch, sky/reference/overlay uploads).
+- `python -m pytest -q` runs the backend suite in forced/automatic mode. Without the native extension it is **65 passed, 29 skipped** (~47 s): existing core tests plus Auto Enhance pure/API/quality/scopes tests; the 27 native parity/dispatch tests and the native Auto Enhance parity test skip automatically. With the C++ extension built the same command is **93 passed, 1 skipped** (~45 s). Auto Enhance quality tests run all 28 CC0 fixtures in both modes and enforce the measured thresholds in [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).
 - **With the C++ extension built** the same command runs **66 tests**: all core tests now exercise the native dispatch path through `apply_adjustments`/`blend_layer`, and `tests/test_native.py` adds parity comparisons for 14 adjustment scenarios (exposure, white balance, tone, vibrance, dehaze ±, clarity, sharpen, fade/vignette, noise reduction, four presets), all 9 blend modes × mask × opacity, grain statistics, shape resizing and tiny-image handling, plus the identity shortcut.
-- `RG_E2E=1 python -m pytest tests/e2e -q` runs three Playwright tests against a real uvicorn subprocess: desktop editing/export/reload (also palette navigation, theme commands and native badge), layer-stack grip drag-reorder with undo, and mobile layout (no horizontal overflow at 390/740 px, drawer, on-screen palette, double-tap zoom in/out, theme and export sheets fit, landscape). Tests are skipped automatically unless `RG_E2E=1`; they use Google Chrome (`channel="chrome"`) or a Playwright-installed Chromium.
-- `scripts/make_assets.py` and `scripts/make_skies.py` generate the synthetic demo and sky plates; no personal photos are required or committed. `scripts/benchmark_native.py` reports the C++ vs Python timings shown above.
+- `RG_E2E=1 python -m pytest tests/e2e -q` runs six Playwright tests against a real uvicorn subprocess: desktop editing/export/reload, layer-stack drag-reorder, mobile layout, the full Auto Enhance flow (import preference ON default, one-click toolbar, undo/redo persistence, Amount/Intent/mood toggle re-planning, picker, analysis modal, remove/undo, preference OFF on new import), import failure with clean project + Retry toast, and Scopes (card tabs, mask/auto-region sampling, modal, palette, mobile fit/no overflow). Tests are skipped automatically unless `RG_E2E=1`; they use Google Chrome (`channel="chrome"`) or a Playwright-installed Chromium.
+- `scripts/make_assets.py`, `scripts/make_skies.py`, `scripts/make_quality_fixtures.py` and `scripts/evaluate_quality_corpus.py` generate the demo/sky plates and the 28-image photo-quality corpus (22 procedural + 6 CC0 Wikimedia real photos, attribution in manifest/benchmark doc); no personal photos are committed. `tests/test_auto_enhance_quality.py` + `tests/test_scopes.py` cover the new engine/corpus/scopes contracts. `scripts/benchmark_native.py` reports the C++ vs Python timings shown above.
 - **GitHub Actions** (`.github/workflows/ci.yml`) runs on `ubuntu-latest` and `windows-latest` with Python 3.11: install requirements, run tests with `RASTERGATOR_NATIVE=0`, build the native module (`native/build.ps1` on Windows, `native/build.sh` on Linux), run tests with `RASTERGATOR_NATIVE=1`, then boot-check `/api/meta` with native available.
 
 ## 9. Extending

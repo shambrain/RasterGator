@@ -45,7 +45,13 @@ const ui = {
   drawerOpen: true,
   layerDrag: null,
   touch: new Map(), pinch: null, tap: null, lastTap: null,
+  aePick: false, aeBusy: false, aeSeq: 0,
+  prefsOpen: false,
+  scopeType: 'waveform', scopeRegion: 'image', scopesData: null, scopesLoading: false, scopesError: '',
+  scopesSeq: 0,
 };
+const AE_IMPORT_PREF_KEY = 'rg-auto-enhance-new';
+const autoEnhanceOnImport = () => localStorage.getItem(AE_IMPORT_PREF_KEY) !== '0';
 let paletteItems = [];
 let paletteIndex = 0;
 
@@ -68,12 +74,15 @@ async function api(path, options = {}) {
 const pid = () => state?.id;
 
 /* ------------------------------------------------------------------ toast */
-function toast(message, kind = 'info', timeout = 3600) {
+function toast(message, kind = 'info', timeout = 3600, action = null) {
   const wrap = els.toasts;
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   const ic = kind === 'error' ? 'info' : kind === 'success' ? 'check' : 'leaf';
-  el.innerHTML = `${icon(ic, 17)}<div>${esc(message)}</div>`;
+  el.innerHTML = `${icon(ic, 17)}<div>${esc(message)}</div>${action ? `<button class="toast-act" type="button">${esc(action.label || 'Retry')}</button>` : ''}`;
+  if (action && typeof action.run === 'function') {
+    el.querySelector('.toast-act').onclick = () => { el.remove(); try { action.run(); } catch (e) { toast(e.message, 'error'); } };
+  }
   wrap.appendChild(el);
   setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 240); }, timeout);
 }
@@ -82,7 +91,8 @@ function setCalmMessage(msg) { if (els.calmMessage) els.calmMessage.textContent 
 
 /* ------------------------------------------------------------------ snapshot / history */
 function snapshot() {
-  return clone({ layers: state.layers, selected_layer: state.selected_layer, transform: state.transform, base_asset: state.base_asset });
+  return clone({ layers: state.layers, selected_layer: state.selected_layer, transform: state.transform,
+    base_asset: state.base_asset, auto_enhance: state.auto_enhance ?? null });
 }
 function pushHistory() {
   if (!state) return;
@@ -97,6 +107,7 @@ function applySnapshot(snap) {
   state.selected_layer = snap.selected_layer;
   state.transform = clone(snap.transform);
   state.base_asset = snap.base_asset;
+  if (snap.auto_enhance) state.auto_enhance = clone(snap.auto_enhance); else delete state.auto_enhance;
   ui.activeSlider = null; ui.activeProp = null;
   invalidateViewCaches(true);
 }
@@ -108,14 +119,16 @@ async function undo() {
   if (!state || !history.length) return;
   redoStack.push(snapshot());
   applySnapshot(history.pop());
-  renderAll(); setStatus('Undid last change'); await runSync();
+  renderAll(); setStatus('Undid last change');
+  pendingSync = true; setSaveState('saving'); await runSync();
   setCalmMessage('Undone. Take your time — every step is reversible.');
 }
 async function redo() {
   if (!state || !redoStack.length) return;
   history.push(snapshot());
   applySnapshot(redoStack.pop());
-  renderAll(); setStatus('Redid change'); await runSync();
+  renderAll(); setStatus('Redid change');
+  pendingSync = true; setSaveState('saving'); await runSync();
 }
 function invalidateViewCaches(clearBefore = true) {
   ui.maskCache.clear();
@@ -140,11 +153,13 @@ function adoptDoc(doc, { preserveView = false } = {}) {
   if (!state.ai) state.ai = {};
   if (!preserveView || switching) {
     ui.zoom = 1; ui.panX = 0; ui.panY = 0; ui.tool = 'select'; ui.draft = null; ui.cursor = null;
-    ui.compare = false; ui.beforeBitmap = null; ui.beforeKey = '';
+    ui.compare = false; ui.beforeBitmap = null; ui.beforeKey = ''; ui.aePick = false;
+    els.stage?.classList.remove('picking');
     ui.detections = Array.isArray(state.ai.detections) ? state.ai.detections : [];
     if (switching) {
       ui.previewBitmap = null;
       els.canvasStack?.classList.add('hidden');
+      ui.scopesData = null; ui.scopesError = ''; ui.scopeRegion = 'image'; ui.scopesSeq++;
     }
   } else {
     ui.detections = Array.isArray(state.ai.detections) ? state.ai.detections : ui.detections;
@@ -191,6 +206,7 @@ async function createFromFile(file) {
     const doc = await api('/api/projects', { method: 'POST', body: fd });
     history = []; redoStack = [];
     await finishNewProject(doc);
+    if (autoEnhanceOnImport() && state?.id === doc.id) await runImportAutoEnhance(doc.id);
     refreshRecents(true);
   } catch (e) { toast(e.message, 'error'); setStatus('Import failed'); }
   finally { setLoading(false); }
@@ -253,7 +269,8 @@ async function runSync() {
       if (!cur) break;
       setSaveState('saving');
       try {
-        const body = { layers: cur.layers, selected_layer: cur.selected_layer, transform: cur.transform, base_asset: cur.base_asset, name: cur.name };
+        const body = { layers: cur.layers, selected_layer: cur.selected_layer, transform: cur.transform,
+          base_asset: cur.base_asset, name: cur.name, auto_enhance: cur.auto_enhance ?? null };
         const doc = await api(`/api/projects/${cur.id}`, { method: 'PUT', body });
         cur.updated_at = doc.updated_at;
         if (cur === state) {
@@ -314,6 +331,7 @@ async function loadPreview(showSpinner = false) {
     els.loadingVeil.classList.add('hidden'); clearTimeout(ui.loadingTimer);
     ui.loadingCount = 0;
     drawAll();
+    scheduleScopes(90);
   } catch (e) {
     if (seq === ui.previewSeq) { toast(`Preview could not be rendered: ${e.message}`, 'error'); }
   } finally {
@@ -401,6 +419,13 @@ function updateChrome() {
   els.btnCompare.disabled = !has;
   els.btnBefore.disabled = !has;
   els.btnFocus.disabled = !has && !ui.focus;
+  if (els.btnAutoEnhance) {
+    els.btnAutoEnhance.disabled = !has || ui.aeBusy;
+    els.btnAutoEnhance.classList.toggle('busy', ui.aeBusy);
+    els.btnAutoEnhance.title = has && autoLayer() ? 'Re-analyse and replace the Auto Enhance layer' : 'Auto Enhance — one reversible layer, calibrated to the original';
+  }
+  if (els.btnPrefs) els.btnPrefs.setAttribute('aria-expanded', String(!!(els.popPrefs && !els.popPrefs.classList.contains('hidden'))));
+  els.stage.classList.toggle('picking', !!ui.aePick);
   els.btnFocus.setAttribute('aria-pressed', String(ui.focus));
   els.btnCompare.setAttribute('aria-pressed', String(ui.compare));
   els.btnFocusRight.innerHTML = `${icon('leaf', 14)}<span>${ui.focus ? 'Leave Calm Focus' : 'Enter Calm Focus'}</span>`;
@@ -439,7 +464,8 @@ function updateStageHint() {
   if (!state) return;
   const narrow = window.innerWidth <= 760;
   let txt;
-  if (!isIdentityTransform()) txt = narrow ? 'Frame changed · reset the frame to paint masks or retouch.' : 'Frame changed — rotate/flip/crop are active. Reset frame to paint masks or retouch.';
+  if (ui.aePick) txt = narrow ? 'Pick neutral · tap an even grey or white surface' : 'Pick neutral · click an even grey or white surface on the photo · Esc cancels';
+  else if (!isIdentityTransform()) txt = narrow ? 'Frame changed · reset the frame to paint masks or retouch.' : 'Frame changed — rotate/flip/crop are active. Reset frame to paint masks or retouch.';
   else if (ui.tool === 'brush') txt = narrow ? 'Mask brush · drag over the photo to paint · each stroke can be undone' : `Mask brush · drag over the photo to ${ui.maskMode === 'subtract' ? 'hide (subtract)' : 'add'} mask · [ and ] resize · hold Space to pan`;
   else if (ui.tool === 'retouch') txt = narrow ? 'Retouch brush · paint over a small distraction to heal a copy' : 'Retouch brush · paint over a distraction to heal it · edits use a new copy, original stays safe';
   else if (ui.compare) txt = 'Before / after split · drag the centre handle';
@@ -452,6 +478,8 @@ function updateZoomLabel() { els.zoomLabel.textContent = `${Math.round(ui.zoom *
 
 function renderAll() {
   updateChrome();
+  renderAeCard();
+  renderScopesCard();
   renderLeftPanel();
   updateChrome();
   scheduleOverlay();
@@ -459,8 +487,9 @@ function renderAll() {
 function wireStaticIcons() {
   const set = (id, name, label = '', size = 16) => { const el = document.getElementById(id); if (!el) return; el.innerHTML = `${icon(name, size)}${label ? `<span class="btn-lb">${label}</span>` : ''}`; };
   set('btn-import', 'folder', 'Open'); set('btn-recent', 'clock', 'Recent');
+  set('btn-auto-enhance', 'sparkle', 'Auto Enhance');
   set('btn-undo', 'undo'); set('btn-redo', 'redo'); set('btn-before', 'eye', 'Original'); set('btn-compare', 'split', 'Split');
-  set('btn-focus', 'leaf', 'Focus'); set('btn-theme', 'palette', 'Themes'); set('btn-help', 'help'); set('btn-export', 'download', 'Export');
+  set('btn-focus', 'leaf', 'Focus'); set('btn-theme', 'palette', 'Themes'); set('btn-prefs', 'sliders', 'Prefs'); set('btn-help', 'help'); set('btn-export', 'download', 'Export');
   set('btn-drawer', 'sliders', 'Tools'); set('btn-drawer-close', 'x');
   set('btn-focus-right', 'leaf'); set('btn-motion', 'leaf');
   const palBtn = document.getElementById('btn-palette');
@@ -502,6 +531,7 @@ function sliderRow(key, value, { prop = false, specOverride = null } = {}) {
 function renderAdjustPanel() {
   const sel = selectedLayer(); if (!sel) return '';
   let html = panelHead('Light · colour · detail', 'Adjust', 'Fine, reversible changes to the selected layer.');
+  html += renderAeInline();
   if (sel.type !== 'adjustment') {
     html += `<div class="notice"><span>${icon('info', 16)}</span><div><b>${esc(sel.name)}</b> is a ${sel.type === 'sky' ? 'sky replacement' : 'image overlay'} layer. Its strength is in Layers, or pick the Base Grade / an adjustment layer to edit light and colour.</div></div>`;
     html += `<div class="section"><div class="btn-row"><button class="btn soft" data-action="select-base">${icon('sliders', 15)} Edit Base Grade</button><button class="btn ghost" data-action="go-layers">${icon('layers', 15)} Layer settings</button></div></div>`;
@@ -738,7 +768,7 @@ function renderLeftPanel() {
 /* ------------------------------------------------------------------ panel interaction */
 function onPanelClick(ev) {
   const tr = ev.target.closest('[data-action]');
-  if (tr && els.leftPanel.contains(tr)) {
+  if (tr && (els.leftPanel.contains(tr) || els.aeCard?.contains(tr))) {
     if (tr.disabled || tr.classList.contains('busy')) return;
     handleAction(tr.dataset.action, tr, ev);
     return;
@@ -799,6 +829,7 @@ async function handleAction(action, el, ev) {
     case 'tool': {
       const tool = el.dataset.tool;
       if ((tool === 'brush' || tool === 'retouch') && !isIdentityTransform()) { toast('Reset the frame first — brush tools use original canvas coordinates.', 'info'); break; }
+      ui.aePick = false;
       ui.tool = tool; ui.draft = null; ui.cursor = null; renderLeftPanel(); updateChrome(); scheduleOverlay();
       if (tool === 'brush') setCalmMessage('Mask brush ready. Paint gently — every stroke is a new reversible step.');
       if (tool === 'retouch') setCalmMessage('Retouch paints on a safe copy. The original photo is untouched.');
@@ -831,7 +862,9 @@ async function handleAction(action, el, ev) {
     case 'delete-layer': {
       const id = el.dataset.layer || sel?.id; const layer = state.layers.find(l => l.id === id); if (!layer) break;
       if (layer.id === 'base') { toast('The Base Grade keeps its name and cannot be deleted — use Reset instead.', 'info'); break; }
-      pushHistory(); const idx = state.layers.findIndex(l => l.id === id); state.layers.splice(idx, 1); state.selected_layer = state.layers[Math.max(0, idx - 1)]?.id || state.layers[0].id; markChanged({ message: `${layer.name} removed — undo is available` }); renderAll(); break;
+      pushHistory(); const idx = state.layers.findIndex(l => l.id === id); state.layers.splice(idx, 1); state.selected_layer = state.layers[Math.max(0, idx - 1)]?.id || state.layers[0].id;
+      if (id === 'auto_enhance') delete state.auto_enhance;
+      markChanged({ message: `${layer.name} removed — undo is available` }); renderAll(); break;
     }
     case 'move-up': case 'move-down': {
       if (!sel) break; const i = state.layers.findIndex(l => l.id === sel.id); const j = action === 'move-up' ? i + 1 : i - 1;
@@ -843,6 +876,17 @@ async function handleAction(action, el, ev) {
     case 'apply-preset': await applyPreset(el.dataset.preset); break;
     case 'apply-sky': await applySky(el.dataset.sky); break;
     case 'upload-sky': els.fileSky.click(); break;
+    case 'ae-apply': await applyAutoEnhance({ prefs: autoAePrefs(), source: 'toolbar' }); break;
+    case 'ae-reanalyse': await applyAutoEnhance({ prefs: autoAePrefs(), source: 'reanalyse' }); break;
+    case 'ae-intent': {
+      const intent = el.dataset.intent;
+      if (['natural', 'balanced', 'vivid'].includes(intent)) await reapplyAutoWithPatch({ intent });
+      break;
+    }
+    case 'ae-remove': await removeAutoEnhance(); break;
+    case 'ae-analysis': openAutoAnalysisModal(); break;
+    case 'ae-wb-pick': toggleAePick(); break;
+    case 'ae-prefs': openPrefsPopover(); break;
     default: break;
   }
 }
@@ -905,6 +949,7 @@ function liveOutputFor(el, value) {
 function onPanelInput(ev) {
   const el = ev.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+  if (el.matches('[data-ae]')) { onAeInput(ev); return; }
   if (el.matches('input[type="range"][data-adj]')) {
     const key = el.dataset.adj; const sel = selectedLayer(); if (!sel || sel.type !== 'adjustment') return;
     if (ui.activeSlider !== key) { pushHistory(); ui.activeSlider = key; }
@@ -942,6 +987,7 @@ function onPanelInput(ev) {
 function onPanelChange(ev) {
   const el = ev.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+  if (el.matches('[data-ae], [data-ae-check]')) { onAeChange(ev); return; }
   if (el.matches('input[data-adj]') && el.type === 'range') { ui.activeSlider = null; scheduleSync(0); }
   else if (el.matches('input[data-prop]') && el.type === 'range') { ui.activeProp = null; scheduleSync(0); }
   else if (el.id === 'layer-name-input') {
@@ -1042,6 +1088,526 @@ async function uploadOverlayFile(file) {
     toast('Image layer added. Lower opacity or blend it in Layers.', 'success');
     setStatus('Image overlay layer added — opacity 85%'); setCalmMessage('Overlay added on its own layer. Lower its opacity or blend it to taste.');
   } catch (e) { popHistory(); toast(`Overlay failed: ${e.message}`, 'error'); }
+}
+
+/* ------------------------------------------------------------------ Auto Enhance (v1.2, issue #8) */
+function autoLayer() { return state?.layers?.find(l => l.id === 'auto_enhance') || null; }
+function autoMeta() { return (state && state.auto_enhance && typeof state.auto_enhance === 'object') ? state.auto_enhance : null; }
+function defaultAePrefs() {
+  const d = META?.auto_enhance?.defaults || {};
+  return {
+    intent: d.intent || 'natural', amount: Number(d.amount ?? 100),
+    preserve_mood: d.preserve_mood !== false, protect_skin: d.protect_skin !== false, preserve_texture: true,
+  };
+}
+function autoAePrefs() {
+  const d = defaultAePrefs(); const m = autoMeta()?.preferences || {};
+  return {
+    intent: ['natural', 'balanced', 'vivid'].includes(m.intent) ? m.intent : d.intent,
+    amount: clamp(Number(m.amount ?? d.amount), 0, 100),
+    preserve_mood: m.preserve_mood !== undefined ? !!m.preserve_mood : d.preserve_mood,
+    protect_skin: m.protect_skin !== undefined ? !!m.protect_skin : d.protect_skin,
+    preserve_texture: true,
+  };
+}
+function autoIsManual() {
+  const meta = autoMeta(), layer = autoLayer();
+  if (!meta || !layer || !meta.plan?.values) return false;
+  return JSON.stringify(layer.adjustments || {}) !== JSON.stringify(meta.plan.values);
+}
+function autoAuditConfidence(meta) {
+  const ds = meta?.plan?.decisions || [];
+  if (!ds.length) return null;
+  const applied = ds.filter(d => d.status === 'applied');
+  const source = applied.length ? applied : ds;
+  return Math.round(source.reduce((n, d) => n + Number(d.confidence || 0), 0) / source.length * 100);
+}
+function aeIntentLabel(id) { return id === 'vivid' ? 'Vivid' : id === 'balanced' ? 'Balanced' : 'Natural'; }
+function renderAeCardBody() {
+  if (!state) return `<div class="card-head"><h3>Auto Enhance</h3><span class="badge-soft">8-bit sRGB</span></div><p class="ae-lead">Open a photo to run a calibrated, reversible Auto Enhance.</p>`;
+  const layer = autoLayer(), meta = autoMeta(), busy = !!ui.aeBusy;
+  if (!layer) {
+    return `<div class="card-head"><h3>Auto Enhance</h3><span class="badge-soft">8-bit sRGB</span></div>
+      <p class="ae-lead">One click balances exposure, white balance and colour — texture, clarity and sharpening stay untouched.</p>
+      <div class="btn-row"><button class="btn primary sm" type="button" data-action="ae-apply" ${busy ? 'disabled' : ''}>${icon('sparkle', 14)} Auto Enhance</button></div>
+      <div class="ae-meta-line"><span class="tag">${icon('shield', 11)} original safe</span><span>Analysis is local &amp; cached</span></div>`;
+  }
+  const p = autoAePrefs(), manual = autoIsManual();
+  const summary = meta?.summary || 'Auto Enhance applied';
+  const engine = meta?.engine_version || layer.auto_enhance?.engine_version || META?.auto_enhance?.engine_version || '—';
+  const confidence = autoAuditConfidence(meta);
+  const intents = META?.auto_enhance?.intents || ['natural', 'balanced', 'vivid'];
+  const tags = [];
+  if (meta?.protections?.length) tags.push(meta.protections[0]);
+  else tags.push('fine detail preserved — clarity, dehaze, sharpening and noise reduction stay 0');
+  return `<div class="card-head"><h3>Auto Enhance</h3><span class="ae-status ${manual ? 'manual' : ''}">${manual ? 'Edited' : 'Applied'}</span></div>
+    <p class="ae-summary" data-ae-summary>${esc(summary)}</p>
+    ${manual ? `<div class="ae-note">${icon('info', 13)}<span>This layer was edited after Auto Enhance. Re-analyse replaces this one layer — it never stacks a second copy.</span></div>` : ''}
+    <div class="ae-control">
+      <div class="sr-head"><label for="ae-amount-${meta ? 'on' : 'off'}">Amount</label><output data-ae-out="amount">${Math.round(p.amount)}%</output></div>
+      <input type="range" data-ae="amount" min="0" max="100" step="1" value="${Math.round(p.amount)}" style="--fill:${Math.round(p.amount)}%" aria-label="Auto Enhance amount" ${busy ? 'disabled' : ''}>
+    </div>
+    <div class="ae-control">
+      <div class="sr-head"><label>Intent</label><small>${p.intent === 'natural' ? 'default, restrained' : p.intent === 'balanced' ? 'slightly more colour' : 'more colour, same protections'}</small></div>
+      <div class="ae-intent" role="group" aria-label="Auto Enhance intent">
+        ${intents.map(id => `<button type="button" class="${p.intent === id ? 'active' : ''}" data-action="ae-intent" data-intent="${id}" aria-pressed="${p.intent === id}" ${busy ? 'disabled' : ''}>${esc(aeIntentLabel(id))}</button>`).join('')}
+      </div>
+    </div>
+    <div class="ae-checks">
+      <label class="ae-check"><input type="checkbox" data-ae-check="preserve_mood" ${p.preserve_mood ? 'checked' : ''} ${busy ? 'disabled' : ''}><span><b>Preserve scene mood</b><small>Keep deliberate warm/cool, night and neon light</small></span></label>
+      <label class="ae-check"><input type="checkbox" data-ae-check="protect_skin" ${p.protect_skin ? 'checked' : ''} ${busy ? 'disabled' : ''}><span><b>Protect faces &amp; skin</b><small>Conservative global caps; no smoothing or redraw</small></span></label>
+      <label class="ae-check locked" title="Texture and fine detail can never be disabled in Auto Enhance"><input type="checkbox" data-ae-check="preserve_texture" checked disabled><span><b>Preserve texture &amp; detail</b><small>Always on · zero sharpening, denoise, dehaze, clarity</small></span></label>
+    </div>
+    <div class="ae-tagline">${icon('shield', 12)}<span>${esc(tags[0])}</span></div>
+    <div class="ae-actions">
+      <button class="btn soft sm" type="button" data-action="ae-reanalyse" ${busy ? 'disabled' : ''}>${icon('refresh', 13)} Re-analyse</button>
+      <button class="btn ghost sm ${ui.aePick ? 'active' : ''}" type="button" data-action="ae-wb-pick" aria-pressed="${!!ui.aePick}" ${busy ? 'disabled' : ''}>${icon('droplet', 13)} ${ui.aePick ? 'Click a neutral…' : 'Pick neutral'}</button>
+      <button class="btn ghost sm" type="button" data-action="ae-analysis">${icon('info', 13)} Show analysis</button>
+      <button class="btn quiet sm danger" type="button" data-action="ae-remove" ${busy ? 'disabled' : ''}>${icon('trash', 13)} Remove</button>
+    </div>
+    <div class="ae-meta-line"><span class="tag">${icon('shield', 11)} engine ${esc(engine)}</span>${confidence != null ? `<span>Audit confidence ${confidence}%</span>` : ''}<span>8-bit sRGB</span></div>`;
+}
+function renderAeCard() {
+  if (!els.aeCard) return;
+  els.aeCard.innerHTML = renderAeCardBody();
+  els.aeCard.classList.toggle('ae-busy', !!ui.aeBusy);
+}
+function renderAeInline() {
+  return `<div class="section ae-inline-wrap"><div class="card-soft ae-inline ${ui.aeBusy ? 'ae-busy' : ''}">${renderAeCardBody()}</div></div>`;
+}
+function setAeBusyUi(on) {
+  if (els.btnAutoEnhance) { els.btnAutoEnhance.disabled = !!on || !state; els.btnAutoEnhance.classList.toggle('busy', !!on); }
+  $$('[data-action^="ae-"]').forEach(b => { if (on) { if (!b.disabled) b.dataset.aeWasEnabled = '1'; b.disabled = true; } else if (b.dataset.aeWasEnabled) { b.disabled = false; delete b.dataset.aeWasEnabled; } });
+  $$('[data-ae], input[data-ae-check]').forEach(i => { i.disabled = !!on || i.dataset.aeCheck === 'preserve_texture'; });
+  $$('.ae-inline, #ae-card').forEach(c => c.classList.toggle('ae-busy', !!on));
+}
+async function runImportAutoEnhance(pid) {
+  if (!state || state.id !== pid || !autoEnhanceOnImport()) return false;
+  return applyAutoEnhance({ prefs: defaultAePrefs(), source: 'import' });
+}
+async function applyAutoEnhance({ prefs = null, source = 'toolbar' } = {}) {
+  if (!state || ui.aeBusy) return false;
+  const startId = state.id, seq = ++ui.aeSeq;
+  const usePrefs = { ...autoAePrefs(), ...(prefs || {}), preserve_texture: true };
+  ui.aePick = false; ui.aeBusy = true; setAeBusyUi(true); updateChrome();
+  let pushed = false;
+  try {
+    pushHistory(); pushed = true;
+    const an = await api(`/api/projects/${startId}/enhance/analyze`, { method: 'POST', body: { preferences: usePrefs } });
+    const res = await api(`/api/projects/${startId}/enhance/apply`, { method: 'POST', body: {
+      source_hash: an.source_hash, engine_version: an.engine_version, analysis_id: an.analysis_id, preferences: usePrefs } });
+    if (!state || state.id !== startId || seq !== ui.aeSeq) return false;
+    if (!res.changed) {
+      if (pushed) popHistory();
+      adoptDoc(res.project, { preserveView: true }); setSaveState('saved');
+      ui.aeBusy = false; setAeBusyUi(false); renderAll();
+      if (source === 'toolbar') toast('Auto Enhance is already up to date.', 'info');
+      return true;
+    }
+    adoptDoc(res.project, { preserveView: true });
+    setSaveState('saved');
+    ui.aeBusy = false; setAeBusyUi(false);
+    renderAll();
+    await Promise.all([loadPreview(), loadHistogram()]);
+    setStatus(`Auto Enhance applied · ${res.summary}`);
+    setCalmMessage('Auto Enhance is one reversible layer. Lower the amount, change intent or undo to compare with the original.');
+    if (source === 'import') toast('Auto Enhance applied on import — undo to see the untouched original.', 'success');
+    else if (source === 'toolbar' || source === 'reanalyse') toast('Auto Enhance ready — adjust amount, or pick a neutral surface if needed.', 'success');
+    return true;
+  } catch (e) {
+    if (state && state.id === startId) {
+      if (pushed) popHistory();
+      ui.aeBusy = false; setAeBusyUi(false);
+      renderAll();
+      const retryPrefs = usePrefs, retrySource = source;
+      toast(`Auto Enhance could not finish: ${e.message}. Your photo is unchanged.`, 'error', 9000,
+        { label: 'Retry', run: () => applyAutoEnhance({ prefs: retryPrefs, source: retrySource }) });
+    }
+    return false;
+  } finally {
+    if (state && state.id === startId) {
+      ui.aeBusy = false; setAeBusyUi(false); updateChrome(); renderAeCard();
+    } else ui.aeBusy = false;
+  }
+}
+async function reapplyAutoWithPatch(patch) {
+  if (!state || ui.aeBusy) return;
+  const prefs = { ...autoAePrefs(), ...(patch || {}), preserve_texture: true };
+  await applyAutoEnhance({ prefs, source: 'controls' });
+}
+async function removeAutoEnhance() {
+  if (!state || ui.aeBusy) return;
+  const startId = state.id, seq = ++ui.aeSeq;
+  ui.aePick = false; ui.aeBusy = true; setAeBusyUi(true); updateChrome();
+  let pushed = false;
+  try {
+    pushHistory(); pushed = true;
+    const res = await api(`/api/projects/${startId}/enhance`, { method: 'DELETE' });
+    if (!state || state.id !== startId || seq !== ui.aeSeq) return;
+    if (!res.removed) { if (pushed) popHistory(); ui.aeBusy = false; setAeBusyUi(false); renderAll(); return; }
+    adoptDoc(res.project, { preserveView: true });
+    if (!state.layers.some(l => l.id === state.selected_layer)) state.selected_layer = res.project.selected_layer || 'base';
+    setSaveState('saved');
+    ui.aeBusy = false; setAeBusyUi(false); renderAll();
+    await Promise.all([loadPreview(), loadHistogram()]);
+    setStatus('Auto Enhance removed — original and your layers kept');
+    setCalmMessage('Auto Enhance removed. Undo brings it back if you change your mind.');
+    toast('Auto Enhance removed. Original and your layers are untouched.', 'success');
+  } catch (e) {
+    if (state && state.id === startId) {
+      if (pushed) popHistory();
+      ui.aeBusy = false; setAeBusyUi(false);
+      renderAll();
+      toast(`Could not remove Auto Enhance: ${e.message}`, 'error', 8000, { label: 'Retry', run: () => removeAutoEnhance() });
+    }
+  } finally {
+    if (state && state.id === startId) { ui.aeBusy = false; setAeBusyUi(false); updateChrome(); renderAeCard(); }
+    else ui.aeBusy = false;
+  }
+}
+function toggleAePick(force = null) {
+  if (!state) return;
+  ui.aePick = force === null ? !ui.aePick : !!force;
+  if (ui.aePick) { ui.tool = 'select'; ui.draft = null; ui.cursor = null; setStatus('Pick neutral — click a grey or white surface on the photo'); }
+  else setStatus('Neutral picker cancelled');
+  if (els.leftPanel) ui.keepPanelScroll = els.leftPanel.scrollTop;
+  renderAll();
+}
+async function pickNeutralAt(nx, ny) {
+  if (!state || ui.aeBusy) return;
+  const startId = state.id, seq = ++ui.aeSeq;
+  ui.aePick = false; ui.aeBusy = true; setAeBusyUi(true); updateChrome();
+  let pushed = false;
+  try {
+    pushHistory(); pushed = true;
+    const res = await api(`/api/projects/${startId}/enhance/wb-pick`, { method: 'POST', body: {
+      x: clamp(Number(nx) || 0, 0, 1), y: clamp(Number(ny) || 0, 0, 1), radius: 0.03, apply: true } });
+    if (!state || state.id !== startId || seq !== ui.aeSeq) return;
+    if (!res.applied) {
+      if (pushed) popHistory();
+      ui.aeBusy = false; setAeBusyUi(false); renderAll();
+      toast('That sample is already close to neutral — white balance left unchanged.', 'info');
+      return;
+    }
+    adoptDoc(res.project, { preserveView: true }); setSaveState('saved');
+    ui.aeBusy = false; setAeBusyUi(false); renderAll();
+    await Promise.all([loadPreview(), loadHistogram()]);
+    const d = res.delta || {};
+    setStatus(`White balance adjusted · Δ temperature ${d.temperature >= 0 ? '+' : ''}${d.temperature || 0}, Δ tint ${d.tint >= 0 ? '+' : ''}${d.tint || 0}`);
+    setCalmMessage('White balance refined from your neutral sample. Undo restores the previous balance.');
+    toast(`White balance refined from the picked ${Math.round((res.sample?.neutral_confidence || 0) * 100)}% neutral sample.`, 'success');
+  } catch (e) {
+    if (state && state.id === startId) {
+      if (pushed) popHistory();
+      ui.aeBusy = false; setAeBusyUi(false);
+      renderAll();
+      toast(`Picker: ${e.message}`, 'error', 6500);
+    }
+  } finally {
+    if (state && state.id === startId) { ui.aeBusy = false; setAeBusyUi(false); updateChrome(); renderAeCard(); }
+    else ui.aeBusy = false;
+  }
+}
+function onAeInput(ev) {
+  const el = ev.target;
+  if (!(el instanceof HTMLInputElement)) return;
+  if (el.matches('input[data-ae="amount"]')) {
+    const v = clamp(Number(el.value), 0, 100);
+    $$('input[data-ae="amount"]').forEach(i => { if (i !== el) i.value = v; i.style.setProperty('--fill', `${v}%`); });
+    $$('[data-ae-out="amount"]').forEach(o => { o.textContent = `${Math.round(v)}%`; });
+  }
+}
+function onAeChange(ev) {
+  const el = ev.target;
+  if (!(el instanceof HTMLInputElement)) return;
+  if (el.matches('input[data-ae="amount"]')) {
+    const v = clamp(Number(el.value), 0, 100);
+    const cur = autoAePrefs();
+    if (Math.abs(v - cur.amount) < 0.5) return;
+    reapplyAutoWithPatch({ amount: v });
+    return;
+  }
+  if (el.matches('input[data-ae-check]')) {
+    const key = el.dataset.aeCheck;
+    if (key === 'preserve_texture') { el.checked = true; return; }
+    if (key === 'preserve_mood' || key === 'protect_skin') reapplyAutoWithPatch({ [key]: el.checked });
+  }
+}
+function aeDecisionValueLabel(key, v) {
+  if (key === 'exposure') return `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)} EV`;
+  if (typeof v === 'number') return String(Math.round(v * 100) / 100);
+  return String(v);
+}
+function openAutoAnalysisModal() {
+  const meta = autoMeta();
+  if (!state) return;
+  if (!meta) { toast('Run Auto Enhance first — there is no analysis record for this project yet.', 'info'); return; }
+  const a = meta.analysis || {}, plan = meta.plan || {}, lum = a.luminance || {}, clip = a.clipping || {}, col = a.color || {};
+  const neutral = a.neutral || {}, regions = a.regions || {}, scenes = a.scenes || {};
+  const root = els.modalRoot;
+  const sceneTags = Object.entries(scenes).filter(([, v]) => Number(v) >= 0.15).sort((x, y) => y[1] - x[1])
+    .map(([k, v]) => `<span class="ae-scene-tag">${esc(k.replace(/_/g, ' '))} <em>${Math.round(v * 100)}%</em></span>`).join('') || '<span class="ae-scene-tag">no strong scene cue <em>neutral</em></span>';
+  const decisionRows = (plan.decisions || []).map(d => `<tr>
+      <td><b>${esc((specFor(d.key)?.label) || d.key.replace(/_/g, ' '))}</b></td>
+      <td class="num">${esc(aeDecisionValueLabel(d.key, d.value))}</td>
+      <td><span class="ae-dec-status ${esc(d.status)}">${esc(d.status)}</span></td>
+      <td class="num">${Math.round(Number(d.confidence || 0) * 100)}%</td>
+      <td>${esc(d.reason || '')}${d.protection ? ` <small>· ${esc(d.protection)}</small>` : ''}</td>
+    </tr>`).join('');
+  const auditConf = autoAuditConfidence(meta);
+  root.innerHTML = `<div class="modal-card wide ae-analysis-modal"><div class="modal-head"><div><h2>Auto Enhance analysis</h2><p>${esc(plan.summary || meta.summary || '')}</p></div><button class="icon-btn" id="modal-close" type="button" aria-label="Close">${icon('x', 18)}</button></div>
+    <div class="modal-body ae-analysis-body">
+      <div class="row ae-analysis-tags"><span class="stat-pill">${icon('shield', 13)} engine ${esc(meta.engine_version || '—')}</span><span class="stat-pill">${icon('image', 13)} ${esc(a.width || state.canvas.width)} × ${esc(a.height || state.canvas.height)} working source</span><span class="stat-pill">8-bit sRGB</span>${auditConf != null ? `<span class="stat-pill">audit confidence ${auditConf}%</span>` : ''}<span class="stat-pill">${meta.manual_edited || autoIsManual() ? 'manual edits after Auto Enhance' : 'no manual edits'}</span></div>
+      <div class="ae-analysis-note">${icon('info', 14)}<span>Analysis reads the immutable original on a downscaled proxy; the edit is one adjustment layer. JPEG white balance is baked into pixels — RAW/HDR/ICC accuracy is out of scope until issue #6.</span></div>
+      <div class="ae-scene-cloud"><b>Scene cues</b><div>${sceneTags}</div></div>
+      <div class="ae-stat-grid">
+        <div><small>Luminance median</small><b>L* ${Number(lum.p50 ?? 0).toFixed(1)}</b><span>p5 ${Number(lum.p5 ?? 0).toFixed(1)} · p95 ${Number(lum.p95 ?? 0).toFixed(1)}</span></div>
+        <div><small>Dynamic range</small><b>${Number(lum.dynamic_range ?? 0).toFixed(1)} L*</b><span>shadow clipping ${(Number(clip.any_low || 0) * 100).toFixed(2)}%</span></div>
+        <div><small>Highlight clipping</small><b>${(Number(clip.any_high || 0) * 100).toFixed(2)}%</b><span>any channel near 250+</span></div>
+        <div><small>Colour</small><b>chroma ${Number(col.mean_chroma ?? 0).toFixed(1)}</b><span>saturation ${Math.round(Number(col.mean_saturation || 0) * 100)}%</span></div>
+        <div><small>Neutral evidence</small><b>${Math.round(Number(neutral.confidence || 0) * 100)}% confidence</b><span>${esc(neutral.reason || '—')}</span></div>
+        <div><small>Mixed lighting</small><b>${Math.round(Number(neutral.mixed_likelihood || scenes.mixed_lighting || 0) * 100)}%</b><span>abstain gate at high likelihood</span></div>
+        <div><small>Faces / skin</small><b>${Number(regions.faces?.count || 0)} face${Number(regions.faces?.count || 0) === 1 ? '' : 's'} · skin ${Math.round(Number(regions.skin?.coverage || 0) * 100)}%</b><span>${regions.skin?.protected ? 'protected (global caps)' : 'no reliable skin region'}</span></div>
+        <div><small>Sky / subject</small><b>sky ${Math.round(Number(regions.sky?.coverage || 0) * 100)}% · subject ${Math.round(Number(regions.subject?.coverage || 0) * 100)}%</b><span>analysis cues only — no regional rewrite</span></div>
+      </div>
+      ${(plan.protections || []).length ? `<div class="ae-protections"><b>Protections &amp; guarantees</b><ul>${plan.protections.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+      ${(plan.abstentions || []).length ? `<div class="ae-protections abstain"><b>Abstentions</b><ul>${plan.abstentions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+      <div class="ae-table-wrap"><table class="ae-decisions"><thead><tr><th>Adjustment</th><th>Proposed</th><th>Status</th><th>Conf.</th><th>Why</th></tr></thead><tbody>${decisionRows}</tbody></table></div>
+    </div>
+    <div class="modal-foot"><span class="ae-modal-source">${esc(meta.source_space || '8-bit sRGB working source')}</span><button class="btn primary" id="ae-analysis-close" type="button">Close</button></div></div>`;
+  root.classList.remove('hidden');
+  const close = () => { root.classList.add('hidden'); root.innerHTML = ''; root.onclick = null; };
+  $('#modal-close').onclick = close; $('#ae-analysis-close').onclick = close;
+  root.onclick = (ev) => { if (ev.target === root) close(); };
+}
+function renderPrefsPopover() {
+  if (!els.popPrefs) return;
+  const on = autoEnhanceOnImport();
+  els.popPrefs.innerHTML = `<div class="pop-title"><h3>Preferences</h3><span>saved on this device</span></div>
+    <label class="pref-row"><input type="checkbox" id="pref-auto-import" ${on ? 'checked' : ''}><span><b>Auto-enhance newly opened photos</b><small>Runs once right after a new photo import, as one undoable layer. Never runs on the demo, reopened projects, references, skies or overlays.</small></span></label>
+    <div class="notice" style="margin-top:9px"><span>${icon('info', 15)}</span><div>Auto Enhance always keeps scene mood and texture protection editable only as protections — texture preservation cannot be disabled.</div></div>`;
+  const cb = $('#pref-auto-import', els.popPrefs);
+  if (cb) cb.onchange = () => {
+    localStorage.setItem(AE_IMPORT_PREF_KEY, cb.checked ? '1' : '0');
+    toast(cb.checked ? 'New photos will be auto-enhanced on import.' : 'Auto Enhance on import is off. New photos open untouched.', 'info');
+  };
+}
+
+/* ------------------------------------------------------------------ Scopes (v1.2, issue #10) */
+let scopesTimer = null;
+const SCOPE_TYPES = [['waveform', 'Waveform'], ['parade', 'RGB parade'], ['vectorscope', 'Vectorscope']];
+function scopeLabelFor(type) { return type === 'parade' ? 'RGB parade' : type === 'vectorscope' ? 'Vectorscope' : 'Luma waveform'; }
+function scopeRegionOptions() {
+  const opts = [{ value: 'image', label: 'Whole image' }];
+  if (state) {
+    const masks = new Map();
+    for (const layer of state.layers) {
+      if (layer.type === 'adjustment' && layer.mask && !masks.has(layer.mask)) masks.set(layer.mask, layer.name || layer.id);
+    }
+    if (masks.size) {
+      opts.push({ value: 'mask:visible', label: masks.size > 1 ? `All visible masks (${masks.size})` : 'Visible layer mask' });
+      for (const [maskId, name] of masks) opts.push({ value: `mask:${maskId}`, label: `Mask · ${name}` });
+    }
+  }
+  opts.push({ value: 'auto:subject', label: 'Auto region · Subject' }, { value: 'auto:sky', label: 'Auto region · Sky' },
+    { value: 'auto:skin', label: 'Auto region · Skin' }, { value: 'auto:faces', label: 'Auto region · Faces' });
+  return opts;
+}
+function scopeValidData() {
+  const d = ui.scopesData;
+  return d && d.region && d.region.key === ui.scopeRegion ? d : null;
+}
+function scopeTabsHtml() {
+  return SCOPE_TYPES.map(([id, label]) => `<button type="button" class="${ui.scopeType === id ? 'active' : ''}" data-action="scope-type" data-scope="${id}" aria-pressed="${ui.scopeType === id}">${label}</button>`).join('');
+}
+function scopeRegionSelectHtml() {
+  const opts = scopeRegionOptions();
+  if (!opts.some(o => o.value === ui.scopeRegion)) ui.scopeRegion = 'image';
+  return `<select data-scope-region aria-label="Scope sampling region">${opts.map(o => `<option value="${esc(o.value)}" ${o.value === ui.scopeRegion ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select>`;
+}
+function scopeAriaLabel(data) {
+  const reg = data?.region?.label || 'whole image';
+  const l = data?.stats?.luma || {};
+  return `${scopeLabelFor(ui.scopeType)} for ${reg}, ${data?.sample_count || 0} pixels sampled, luma median ${Math.round(l.p50 || 0)} out of 255. Source 8-bit sRGB.`;
+}
+function scopeFootText(data) {
+  const st = data?.stats || {}, l = st.luma || {};
+  return `L p5 ${Math.round(l.p5 || 0)} · p50 ${Math.round(l.p50 || 0)} · p95 ${Math.round(l.p95 || 0)} · hi ${((st.channel_high_clip || 0) * 100).toFixed(1)}%`;
+}
+function renderScopesCard() {
+  if (!els.scopesCard) return;
+  if (!state) {
+    els.scopesCard.innerHTML = `<div class="card-head"><h3>Scopes</h3><span class="badge-soft">8-bit sRGB</span></div><p class="ae-lead">Waveform, RGB parade and Cb/Cr vectorscope appear when a photo is open. Scopes never modify pixels.</p>`;
+    return;
+  }
+  const data = scopeValidData();
+  let body;
+  if (data) {
+    const cov = data.region?.coverage ?? 1;
+    body = `<canvas id="scope-canvas" width="560" height="320" role="img" aria-label="${esc(scopeAriaLabel(data))}"></canvas>
+      <div class="scope-foot"><span>${esc(data.region.label)} · ${(cov * 100).toFixed(1)}% sampled</span><span>${esc(scopeFootText(data))}</span></div>`;
+  } else if (ui.scopesError) {
+    body = `<div class="scope-error">${icon('info', 14)}<span>${esc(ui.scopesError)}</span><button class="btn quiet sm" type="button" data-action="scope-refresh">${icon('refresh', 12)} Retry</button></div>`;
+  } else {
+    body = `<div class="scope-loading"><span class="spinner sm"></span>${ui.scopesLoading ? 'Computing scopes…' : 'Scopes update after the preview renders.'}</div>`;
+  }
+  els.scopesCard.innerHTML = `<div class="card-head"><h3>Scopes</h3><span class="scope-head-right"><button class="icon-btn sm" type="button" data-action="scope-open" title="Open larger scopes" aria-label="Open larger scopes">${icon('fit', 13)}</button><span class="badge-soft">8-bit sRGB</span></span></div>
+    <div class="scope-tabs" role="group" aria-label="Scope type">${scopeTabsHtml()}</div>
+    ${scopeRegionSelectHtml()}
+    ${body}
+    <div class="scope-source">${icon('info', 11)} Working source: 8-bit sRGB · ${state.layers.length > 1 ? 'current layered render' : 'current render'} · no universal skin-tone target line</div>`;
+  drawScopesCanvas();
+}
+function scopeModalOpen() {
+  const m = els.modalRoot;
+  return !!(m && !m.classList.contains('hidden') && m.querySelector('.scope-modal'));
+}
+function renderScopesModal() {
+  if (!state) return;
+  const data = scopeValidData();
+  let inner;
+  if (data) {
+    const cov = data.region?.coverage ?? 1;
+    inner = `<canvas id="scope-modal-canvas" width="1120" height="640" role="img" aria-label="${esc(scopeAriaLabel(data))}"></canvas>
+      <div class="scope-foot"><span>${esc(data.region.label)} · ${(cov * 100).toFixed(1)}% sampled · ${Number(data.sample_count || 0).toLocaleString()} px</span><span>${esc(scopeFootText(data))}</span></div>`;
+  } else if (ui.scopesError) {
+    inner = `<div class="scope-error">${icon('info', 14)}<span>${esc(ui.scopesError)}</span><button class="btn quiet sm" type="button" data-action="scope-refresh">${icon('refresh', 12)} Retry</button></div>`;
+  } else inner = `<div class="scope-loading"><span class="spinner sm"></span>${ui.scopesLoading ? 'Computing scopes…' : 'Scopes update after the preview renders.'}</div>`;
+  els.modalRoot.innerHTML = `<div class="modal-card wide scope-modal"><div class="modal-head"><div><h2>Scopes</h2><p>${esc(scopeLabelFor(ui.scopeType))} sampled from the current render — 8-bit sRGB working source.</p></div><button class="icon-btn" id="scope-modal-x" type="button" aria-label="Close scopes">${icon('x', 18)}</button></div>
+    <div class="modal-body">
+      <div class="row scope-modal-controls"><div class="scope-tabs" role="group" aria-label="Scope type">${scopeTabsHtml()}</div>${scopeRegionSelectHtml()}</div>
+      ${inner}
+      <div class="ae-analysis-note">${icon('info', 14)}<span>Waveform maps luma (Rec.709) across the frame; parade shows R, G and B separately; Cb/Cr vectorscope shows chroma only and deliberately draws <b>no universal skin-tone target line</b>. Scopes read the rendered result and never alter pixels. JPEG white balance is baked in; RAW/HDR/ICC handling is pending issue #6.</span></div>
+    </div>
+    <div class="modal-foot"><span class="ae-modal-source">${esc(data?.colour_space || '8-bit sRGB (IEC 61966-2-1)')}</span><button class="btn primary" id="scope-modal-close" type="button">Close</button></div></div>`;
+  els.modalRoot.classList.remove('hidden');
+  const close = () => { els.modalRoot.classList.add('hidden'); els.modalRoot.innerHTML = ''; els.modalRoot.onclick = null; };
+  $('#scope-modal-x').onclick = close; $('#scope-modal-close').onclick = close;
+  els.modalRoot.onclick = (ev) => { if (ev.target === els.modalRoot) close(); };
+  drawScopesCanvas();
+}
+function openScopesModal() {
+  if (!state) { toast('Open a photo first to use scopes.', 'info'); return; }
+  closePopovers();
+  const had = !!scopeValidData();
+  ui.scopesError = ''; renderScopesModal();
+  if (!had) scheduleScopes(0);
+}
+function drawScopesCanvas() {
+  const data = scopeValidData(); if (!data) return;
+  $$('#scope-canvas, #scope-modal-canvas').forEach((canvas) => {
+    if (!canvas || !canvas.getContext) return;
+    const ctx = canvas.getContext('2d'), W = canvas.width, H = canvas.height;
+    ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+    ctx.fillStyle = '#0B1020'; ctx.fillRect(0, 0, W, H);
+    const gridStroke = 'rgba(255,255,255,.09)';
+    ctx.lineWidth = Math.max(1, Math.round(W / 700));
+    if (ui.scopeType === 'waveform') {
+      ctx.strokeStyle = gridStroke;
+      for (const t of [0.25, 0.5, 0.75]) { ctx.beginPath(); ctx.moveTo(0, Math.round(H * t) + .5); ctx.lineTo(W, Math.round(H * t) + .5); ctx.stroke(); }
+      const g = data.waveform, off = document.createElement('canvas'); off.width = g.cols; off.height = g.rows;
+      const octx = off.getContext('2d'), im = octx.createImageData(g.cols, g.rows);
+      for (let r = 0; r < g.rows; r++) {
+        const row = g.data[r];
+        for (let c = 0; c < g.cols; c++) {
+          const v = row[c]; if (v <= 0) continue;
+          const i = (r * g.cols + c) * 4, a = Math.min(1, 0.16 + 0.95 * Math.pow(v, 0.62));
+          im.data[i] = 94; im.data[i + 1] = 238; im.data[i + 2] = 188; im.data[i + 3] = Math.round(255 * a);
+        }
+      }
+      octx.putImageData(im, 0, 0);
+      ctx.imageSmoothingEnabled = true; ctx.drawImage(off, 0, 0, W, H);
+      ctx.fillStyle = 'rgba(255,255,255,.42)'; ctx.font = `600 ${Math.max(10, Math.round(W / 64))}px ui-monospace, monospace`;
+      ctx.fillText('100', 6, 15); ctx.fillText('50', 6, Math.round(H / 2) - 5); ctx.fillText('0', 6, H - 6);
+    } else if (ui.scopeType === 'parade') {
+      const p = data.parade, third = W / 3, colors = { r: [255, 84, 96], g: [64, 232, 150], b: [90, 150, 255] };
+      ctx.strokeStyle = gridStroke;
+      for (const t of [0.25, 0.5, 0.75]) { ctx.beginPath(); ctx.moveTo(0, Math.round(H * t) + .5); ctx.lineTo(W, Math.round(H * t) + .5); ctx.stroke(); }
+      for (const [i, ch] of ['r', 'g', 'b'].entries()) {
+        const g = p.channels[ch]; if (!g) continue;
+        const off = document.createElement('canvas'); off.width = p.cols; off.height = p.rows;
+        const octx = off.getContext('2d'), im = octx.createImageData(p.cols, p.rows), col = colors[ch];
+        for (let r = 0; r < p.rows; r++) {
+          const row = g[r];
+          for (let c = 0; c < p.cols; c++) {
+            const v = row[c]; if (v <= 0) continue;
+            const j = (r * p.cols + c) * 4, a = Math.min(1, 0.14 + 0.95 * Math.pow(v, 0.62));
+            im.data[j] = col[0]; im.data[j + 1] = col[1]; im.data[j + 2] = col[2]; im.data[j + 3] = Math.round(255 * a);
+          }
+        }
+        octx.putImageData(im, 0, 0);
+        ctx.imageSmoothingEnabled = true; ctx.drawImage(off, i * third, 0, third, H);
+        ctx.fillStyle = 'rgba(255,255,255,.5)'; ctx.font = `700 ${Math.max(10, Math.round(W / 64))}px ui-monospace, monospace`;
+        ctx.fillText(ch.toUpperCase(), i * third + 7, 15);
+      }
+      ctx.strokeStyle = 'rgba(255,255,255,.18)';
+      for (const x of [third, third * 2]) { ctx.beginPath(); ctx.moveTo(Math.round(x) + .5, 0); ctx.lineTo(Math.round(x) + .5, H); ctx.stroke(); }
+    } else {
+      const v = data.vectorscope, bins = v.bins, side = Math.min(W - 24, H - 16), x0 = (W - side) / 2, y0 = (H - side) / 2;
+      const off = document.createElement('canvas'); off.width = bins; off.height = bins;
+      const octx = off.getContext('2d'), im = octx.createImageData(bins, bins);
+      for (let r = 0; r < bins; r++) {
+        const row = v.data[r];
+        for (let c = 0; c < bins; c++) {
+          const d = row[c]; if (d <= 0) continue;
+          const j = (r * bins + c) * 4, a = Math.min(1, 0.14 + 0.95 * Math.pow(d, 0.62));
+          im.data[j] = Math.round(92 + 120 * a); im.data[j + 1] = Math.round(210 + 30 * a); im.data[j + 2] = 255; im.data[j + 3] = Math.round(255 * a);
+        }
+      }
+      octx.putImageData(im, 0, 0);
+      ctx.imageSmoothingEnabled = true; ctx.drawImage(off, x0, y0, side, side);
+      const cx = W / 2, cy = y0 + side / 2;
+      ctx.strokeStyle = 'rgba(255,255,255,.25)';
+      ctx.beginPath(); ctx.moveTo(x0, cy + .5); ctx.lineTo(x0 + side, cy + .5); ctx.moveTo(cx + .5, y0); ctx.lineTo(cx + .5, y0 + side); ctx.stroke();
+      for (const k of [0.125, 0.25, 0.375]) { ctx.beginPath(); ctx.arc(cx, cy, side * k, 0, Math.PI * 2); ctx.stroke(); }
+      ctx.fillStyle = 'rgba(255,255,255,.55)'; ctx.font = `600 ${Math.max(10, Math.round(W / 68))}px ui-monospace, monospace`;
+      ctx.fillText('Cr ↑', cx + 7, y0 + 14); ctx.fillText('Cb →', x0 + side - 45, cy - 7);
+      ctx.fillStyle = 'rgba(255,255,255,.36)'; ctx.fillText('neutral', cx + 7, cy + 15);
+      ctx.fillStyle = 'rgba(255,255,255,.42)'; ctx.font = `600 ${Math.max(9, Math.round(W / 74))}px ui-monospace, monospace`;
+      ctx.fillText('no skin-tone target line', x0 + 8, y0 + side - 8);
+    }
+  });
+}
+function scheduleScopes(delay = 140) {
+  if (!state) return;
+  clearTimeout(scopesTimer);
+  scopesTimer = setTimeout(() => { loadScopes(); }, delay);
+}
+async function loadScopes() {
+  if (!state) return;
+  const startId = state.id, region = ui.scopeRegion, seq = ++ui.scopesSeq;
+  ui.scopesLoading = true; ui.scopesError = '';
+  try {
+    const data = await api(`/api/projects/${startId}/scopes?region=${encodeURIComponent(region)}&max_dim=720`);
+    if (!state || state.id !== startId || seq !== ui.scopesSeq || region !== ui.scopeRegion) return;
+    ui.scopesData = data; ui.scopesLoading = false; ui.scopesError = '';
+    renderScopesCard();
+    if (scopeModalOpen()) renderScopesModal();
+    drawScopesCanvas();
+  } catch (e) {
+    if (!state || state.id !== startId || seq !== ui.scopesSeq || region !== ui.scopeRegion) return;
+    ui.scopesLoading = false; ui.scopesData = null; ui.scopesError = e.message || 'Scopes failed';
+    renderScopesCard();
+    if (scopeModalOpen()) renderScopesModal();
+  }
+}
+function onScopeClick(ev) {
+  const tr = ev.target.closest('[data-action]'); if (!tr) return;
+  const action = tr.dataset.action; if (!action || !action.startsWith('scope-')) return;
+  if (tr.disabled) return;
+  if (action === 'scope-type') {
+    ui.scopeType = ['waveform', 'parade', 'vectorscope'].includes(tr.dataset.scope) ? tr.dataset.scope : 'waveform';
+    renderScopesCard(); if (scopeModalOpen()) renderScopesModal(); drawScopesCanvas();
+  } else if (action === 'scope-open') { openScopesModal(); }
+  else if (action === 'scope-refresh') { ui.scopesError = ''; ui.scopesData = null; renderScopesCard(); if (scopeModalOpen()) renderScopesModal(); scheduleScopes(0); }
+}
+function onScopeChange(ev) {
+  const el = ev.target;
+  if (el && el.matches && el.matches('select[data-scope-region]')) {
+    ui.scopeRegion = el.value; ui.scopesData = null; ui.scopesError = ''; ui.scopesLoading = true;
+    renderScopesCard(); if (scopeModalOpen()) renderScopesModal();
+    scheduleScopes(0);
+  }
 }
 
 /* ------------------------------------------------------------------ stage drawing */
@@ -1223,6 +1789,14 @@ function touchPair() {
 function onStageDown(ev) {
   if (!state || !ui.previewBitmap) return;
   els.stage.focus({ preventScroll: true });
+  if (ui.aePick) {
+    const pp = imgNorm(ev);
+    if (ev.button === 0 && pp && pp.inside) {
+      ev.preventDefault(); ui.aePick = false; els.stage.classList.remove('picking');
+      pickNeutralAt(pp.nx, pp.ny);
+    }
+    return;
+  }
   if (window.innerWidth <= 760 && isDrawerOpen()) { closeDrawer(); return; }
   const p = imgNorm(ev); if (!p) return;
   const isTouch = ev.pointerType === 'touch';
@@ -1374,7 +1948,13 @@ async function submitRetouch(strokes) {
 }
 
 /* ------------------------------------------------------------------ popovers / recents / theme / help */
-function closePopovers() { [els.popRecent, els.popTheme, els.popHelp].forEach(p => p && p.classList.add('hidden')); }
+function closePopovers() { [els.popRecent, els.popTheme, els.popPrefs, els.popHelp].forEach(p => p && p.classList.add('hidden')); }
+function openPrefsPopover() {
+  if (!els.popPrefs) return;
+  renderPrefsPopover();
+  const open = togglePopover(els.popPrefs, els.btnPrefs);
+  if (open && els.btnPrefs) els.btnPrefs.setAttribute('aria-expanded', 'true');
+}
 function positionPopover(el, trigger) {
   if (!trigger) return;
   if (window.innerWidth <= 760) { el.style.left = ''; el.style.right = ''; return; }
@@ -1489,10 +2069,18 @@ function commandCatalog() {
     add('edit-redo', 'Edit', 'Redo', 'Reapply the last undone change · Ctrl+Shift+Z', 'redo', () => redo(), 'forward again');
     add('edit-auto-tone', 'Edit', 'Auto tone', 'Analyse the photo and set the sliders', 'sparkle', () => { openTab('adjust'); handleAction('auto-tone', tempButton()); }, 'automatic exposure ai analyse');
     add('edit-auto-wb', 'Edit', 'Auto white balance', 'Balance temperature and tint from neutral tones', 'droplet', () => { openTab('adjust'); handleAction('auto-wb', tempButton()); }, 'wb temperature tint neutral');
+    add('edit-auto-enhance', 'Edit', 'Auto Enhance', 'One calibrated, reversible layer for light and colour', 'wand', () => applyAutoEnhance({ prefs: autoAePrefs(), source: 'palette' }), 'automatic ai enhance one click calibrated exposure colour');
+    if (autoLayer()) {
+      add('edit-ae-reanalyse', 'Edit', 'Auto Enhance: Re-analyse', 'Replace the one Auto Enhance layer using current settings', 'refresh', () => applyAutoEnhance({ prefs: autoAePrefs(), source: 'reanalyse' }), 'auto enhance refresh replace reapply');
+      add('edit-ae-pick', 'Edit', ui.aePick ? 'Auto Enhance: Cancel neutral picker' : 'Auto Enhance: Pick neutral', 'Click a grey or white surface to refine white balance', 'droplet', () => toggleAePick(), 'white balance neutral picker temperature tint');
+      add('edit-ae-analysis', 'Edit', 'Auto Enhance: Show analysis', 'Scene cues, confidence, protections and every slider decision', 'info', () => openAutoAnalysisModal(), 'auto enhance inspect analysis diagnostics');
+      add('edit-ae-remove', 'Edit', 'Auto Enhance: Remove', 'Delete only the Auto Enhance layer — user layers stay', 'trash', () => removeAutoEnhance(), 'auto enhance delete revert');
+    }
     add('edit-add-adjustment', 'Layers', 'Add an adjustment layer', 'New non-destructive tone / colour layer', 'plus', () => handleAction('add-adjustment', tempButton()), 'new layer grade');
     add('edit-add-overlay', 'Layers', 'Add an image overlay…', 'Frame, texture or light-leak PNG', 'image', () => els.fileOverlay.click(), 'png layer texture');
     add('edit-detect', 'Masks', 'Detect objects', 'Run YOLOv8n on-device detection', 'target', () => { openTab('masks'); setTimeout(() => { const b = $('button[data-action="detect-objects"]', els.leftPanel); if (b) b.click(); }, 80); }, 'yolo ai boxes find object');
     add('view-compare', 'View', ui.compare ? 'Exit before / after split' : 'Before / after split', 'Drag the centre handle · /', 'split', () => toggleCompare(), 'original compare');
+    add('view-scopes', 'View', 'Show scopes', 'Luma waveform, RGB parade and Cb/Cr vectorscope', 'target', () => openScopesModal(), 'scopes waveform parade vectorscope colour monitor');
     add('view-focus', 'View', ui.focus ? 'Leave Calm Focus' : 'Enter Calm Focus', 'Keep only the canvas and current tools · F', 'leaf', () => setFocus(!ui.focus), 'zen minimal hide panels');
     add('view-fit', 'View', 'Fit photo to screen', 'Reset zoom and pan · 0', 'fit', () => resetView(), 'zoom reset');
     add('view-motion', 'View', ui.reducedMotion ? 'Use normal motion' : 'Reduce motion', 'Minimise animations and transitions', 'leaf', () => setReducedMotion(!ui.reducedMotion), 'animation accessibility');
@@ -1500,6 +2088,11 @@ function commandCatalog() {
   for (const t of (META?.themes || [])) {
     add(`theme-${t.id}`, 'Theme', `Use theme: ${t.name}`, t.note, 'palette', () => { applyTheme(t.id); setStatus(`Theme: ${t.name}`); }, `appearance colours ${t.id} ${t.mode}`, t.swatch?.[1] || '');
   }
+  add('prefs-open', 'Preferences', 'Open preferences', 'Auto-enhance on import and other saved choices', 'sliders', () => openPrefsPopover(), 'settings preferences local');
+  add('prefs-ae-import', 'Preferences', `Auto-enhance new photos on import: ${autoEnhanceOnImport() ? 'On' : 'Off'}`, 'Toggle the ON-by-default import preference', 'sparkle', () => {
+    const next = !autoEnhanceOnImport(); localStorage.setItem(AE_IMPORT_PREF_KEY, next ? '1' : '0'); renderPrefsPopover();
+    toast(next ? 'New photos will be auto-enhanced on import.' : 'Auto Enhance on import is off. New photos open untouched.', 'info');
+  }, 'auto enhance import new photos preference toggle', autoEnhanceOnImport() ? '#12B8B2' : '#8A94A6');
   add('help-open', 'Help', 'Show shortcuts & about', 'Keyboard reference and what is real under the hood', 'help', () => { togglePopover(els.popHelp, els.btnHelp); }, 'keys help about');
   return cmds;
 }
@@ -1622,6 +2215,7 @@ function onKeyDown(ev) {
   if (ev.key === 'Escape') {
     if (!els.palette.classList.contains('hidden')) { closePalette(); return; }
     closePopovers();
+    if (ui.aePick) { toggleAePick(false); return; }
     if (!els.modalRoot.classList.contains('hidden')) { els.modalRoot.classList.add('hidden'); els.modalRoot.innerHTML = ''; }
     else if (window.innerWidth <= 760 && isDrawerOpen()) closeDrawer();
     return;
@@ -1671,7 +2265,7 @@ function onKeyUp(ev) {
 function activateTool(tool) {
   if (!state) return;
   if ((tool === 'brush' || tool === 'retouch') && !isIdentityTransform()) { toast('Reset the frame before using the brush tools.', 'info'); return; }
-  ui.tool = tool; ui.draft = null; ui.cursor = null; ui.tab = 'masks';
+  ui.aePick = false; ui.tool = tool; ui.draft = null; ui.cursor = null; ui.tab = 'masks';
   if (window.innerWidth <= 760) openDrawer();
   renderLeftPanel(); updateChrome(); drawOverlay();
   if (tool === 'brush') setCalmMessage('Mask brush ready. Paint gently — every stroke is a new reversible step.');
@@ -1697,6 +2291,7 @@ const ELEMENT_IDS = {
   chipDims: 'chip-dims', chipLayer: 'chip-layer', toolStatus: 'tool-status', zoomLabel: 'zoom-label', zoomOut: 'zoom-out', zoomIn: 'zoom-in', zoomFit: 'zoom-fit',
   factOriginal: 'fact-original', factCanvas: 'fact-canvas', factLayers: 'fact-layers',
   histCanvas: 'hist-canvas', histShadow: 'hist-shadow', histClip: 'hist-clip', histHigh: 'hist-high',
+  aeCard: 'ae-card', scopesCard: 'scopes-card', btnAutoEnhance: 'btn-auto-enhance', btnPrefs: 'btn-prefs', popPrefs: 'pop-prefs',
   popRecent: 'pop-recent', popTheme: 'pop-theme', popHelp: 'pop-help', emptyRecents: 'empty-recents', emptyOpen: 'empty-open', emptyDemo: 'empty-demo',
   fileImport: 'file-import', fileSky: 'file-sky', fileRef: 'file-ref', fileOverlay: 'file-overlay',
   btnPalette: 'btn-palette', statusNative: 'status-native', palette: 'palette', paletteInput: 'palette-input', paletteList: 'palette-list', paletteIcon: 'palette-icon',
@@ -1711,7 +2306,7 @@ async function boot() {
     els.emptyState.querySelector('.empty-copy').textContent = 'The local RasterGator backend is not responding. Start the app with RasterGator.bat (or python -m rastergator) and refresh this page.';
     toast('Backend not reachable. Start RasterGator and refresh.', 'error', 8000); return;
   }
-  buildThemePopover(); buildHelpPopover();
+  buildThemePopover(); buildHelpPopover(); renderPrefsPopover();
   renderNativeStatus();
   applyTheme(localStorage.getItem('rg-theme') || 'rastergator');
   ui.focus = localStorage.getItem('rg-focus') === '1'; document.documentElement.dataset.focus = ui.focus ? 'true' : 'false';
@@ -1720,6 +2315,7 @@ async function boot() {
   // top bar
   els.brandHome.onclick = () => { if (state) openTab('adjust', { openDrawerOnMobile: false }); else els.emptyOpen?.focus(); };
   els.btnImport.onclick = () => els.fileImport.click();
+  if (els.btnAutoEnhance) els.btnAutoEnhance.onclick = () => { if (state) applyAutoEnhance({ prefs: autoAePrefs(), source: 'toolbar' }); else toast('Open a photo first, then use Auto Enhance.', 'info'); };
   els.emptyOpen.onclick = () => els.fileImport.click(); els.emptyDemo.onclick = createDemo;
   els.fileImport.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) createFromFile(f); };
   els.fileSky.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) uploadSkyFile(f); };
@@ -1737,6 +2333,7 @@ async function boot() {
   els.btnFocus.onclick = () => setFocus(!ui.focus); els.btnFocusRight.onclick = () => setFocus(!ui.focus); els.btnMotion.onclick = () => setReducedMotion(!ui.reducedMotion);
   els.btnExport.onclick = openExportModal;
   els.btnTheme.onclick = (ev) => { ev.stopPropagation(); togglePopover(els.popTheme, els.btnTheme); };
+  if (els.btnPrefs) els.btnPrefs.onclick = (ev) => { ev.stopPropagation(); openPrefsPopover(); };
   els.btnHelp.onclick = (ev) => { ev.stopPropagation(); togglePopover(els.popHelp, els.btnHelp); };
   els.btnRecent.onclick = async (ev) => { ev.stopPropagation(); const open = togglePopover(els.popRecent, els.btnRecent); if (open) await refreshRecents(); };
   if (els.btnDrawer) els.btnDrawer.onclick = () => { if (isDrawerOpen()) closeDrawer(); else openDrawer(); };
@@ -1776,13 +2373,20 @@ async function boot() {
     if (ev.key === 'Enter') { const item = ev.target.closest('[data-recent]'); if (item && !ev.target.closest('[data-del-recent]')) openProject(item.dataset.recent); }
   });
   els.emptyRecents.addEventListener('click', (ev) => { const b = ev.target.closest('[data-recent]'); if (b) openProject(b.dataset.recent); });
-  document.addEventListener('click', (ev) => { if (!ev.target.closest('.popover') && !ev.target.closest('#btn-theme,#btn-help,#btn-recent')) closePopovers(); });
+  document.addEventListener('click', (ev) => { if (!ev.target.closest('.popover') && !ev.target.closest('#btn-theme,#btn-help,#btn-recent,#btn-prefs')) closePopovers(); });
 
-  // left panel events
+  // left panel + Auto Enhance inspector events
   els.leftPanel.addEventListener('click', onPanelClick);
   els.leftPanel.addEventListener('input', onPanelInput);
   els.leftPanel.addEventListener('change', onPanelChange);
   els.leftPanel.addEventListener('dblclick', onPanelDblClick);
+  if (els.aeCard) {
+    els.aeCard.addEventListener('click', onPanelClick);
+    els.aeCard.addEventListener('input', onAeInput);
+    els.aeCard.addEventListener('change', onAeChange);
+  }
+  document.addEventListener('click', onScopeClick);
+  document.addEventListener('change', onScopeChange);
   // Fluent-style drag-to-reorder for the layer stack (grip handle). Up/Down buttons remain for keyboard/touch.
   els.leftPanel.addEventListener('dragstart', (ev) => {
     const handle = ev.target.closest('[data-drag-layer]');
@@ -1855,7 +2459,7 @@ async function boot() {
   window.addEventListener('beforeunload', () => {
     if (!state || !pendingSync) return;
     try {
-      const body = JSON.stringify({ layers: state.layers, selected_layer: state.selected_layer, transform: state.transform, base_asset: state.base_asset, name: state.name });
+      const body = JSON.stringify({ layers: state.layers, selected_layer: state.selected_layer, transform: state.transform, base_asset: state.base_asset, name: state.name, auto_enhance: state.auto_enhance ?? null });
       fetch(`/api/projects/${pid()}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {});
     } catch (_) {}
   });
@@ -1885,7 +2489,8 @@ async function boot() {
   setInterval(tick, 1000);
 
   // tiny test / debugging hooks
-  window.RasterGator = { getState: () => state, getUi: () => ui, openProject, createDemo, createFromFile, openExportModal, api, flushSync, toast };
+  window.RasterGator = { getState: () => state, getUi: () => ui, openProject, createDemo, createFromFile, openExportModal, api, flushSync, toast,
+    applyAutoEnhance, removeAutoEnhance, openAutoAnalysisModal, toggleAePick, autoAePrefs };
 
   await refreshRecents(true);
   renderAll();

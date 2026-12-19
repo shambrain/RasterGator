@@ -6,6 +6,54 @@ All notable changes to RasterGator are documented here. The format follows [Keep
 
 Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](docs/PROGRESS.md#roadmap). Nothing is merged to `main` without passing the fallback + native test jobs on Windows and Linux.
 
+## [1.2.0] — 2026-12-19
+
+**Theme: calibrated image quality — Auto Enhance, photo-fidelity corpus, photographic scopes.**
+
+### Added
+
+- **One-click Auto Enhance (issue #8)** — deterministic, non-generative calibrated starting edit:
+  - `rastergator/engine/auto_enhance.py` (engine `1.0.0`): pure `analyze_source()`, `build_enhancement_plan()`, `apply_enhancement_plan()`; 28-feature-vector report (luminance, per-channel clipping/percentiles, colour/hue profile, soft scene cues, neutral-surface evidence, regions, detail/noise, source-space metadata, warnings); 18 explicit audit decisions (17 sliders + linear tone curve) with reason, confidence, status (`applied`/`abstained`/`neutral`) and protection;
+  - confidence-gated white balance from bright unclipped consistent neutral candidates (excludes skin/wood, foliage, strong sky, saturated objects, neon and clipped pixels); inverse log-ratio temperature/tint solver; abstains on mixed lighting, weak evidence, monochrome, neon, snow/deliberate mood without reliable neutral evidence; grey-world is not used;
+  - scene-aware lift-only exposure (night/low-key/backlit/high-key/snow/outdoor/flat targets) with existing-clip guard and per-channel 99.5th-percentile highlight-headroom cap; bounded highlight/shadow/contrast/point refinements;
+  - automatic clarity, dehaze, sharpening, noise reduction, grain, fade and vignette are always **0**; restrained vibrance/saturation with skin, high-key, fog and backlit caps; Natural/Balanced/Vivid intent; Amount 0–100% scales every adjustment toward neutral (0 = exact identity);
+  - skin/face protection via face + skin candidates and a conservative no-face fallback (profile and macro close-up gates, sky/centre/subject support); implemented as global caps/abstention with no hard regional masks, independent region histograms, face redraw or smoothing;
+  - deterministic GrabCut seeding in `engine/masks.py` for repeatable masks.
+- **Project integration + API** — `rastergator/enhance_service.py` (analysis LRU cache keyed only by source hash + engine version + options, immutable `source.png` SHA-256, layer/metadata lifecycle, neutral picker):
+  - `POST /api/projects/{pid}/enhance/analyze` — versioned report + validated plan, never mutates the project; explicit `EnhanceAnalyzeResponse`/`AutoEnhancePlan`/`AutoEnhanceDecision` Pydantic schemas;
+  - `POST /api/projects/{pid}/enhance/apply` — validates `source_hash`/`engine_version`/`analysis_id` (409 stale codes), atomically inserts/replaces one fixed-id `auto_enhance` adjustment layer at index 1 and versioned `project.auto_enhance` metadata; idempotent (`changed:false` when current); preserves Base Grade and all user layers;
+  - `DELETE /api/projects/{pid}/enhance` — removes only the auto layer + metadata, idempotent;
+  - `POST /api/projects/{pid}/enhance/wb-pick` — samples the current render at normalized x/y, validates neutral suitability, returns/apply an incremental temperature/tint correction to the Auto Enhance or base adjustment layer;
+  - `PUT` metadata reconciliation (omitted keeps + tracks `manual_edited`; layer removed or explicit `auto_enhance: null` clears; missing layer drops metadata); explicit `AutoEnhancePreferences` validation (texture preservation mandatory; unknown keys rejected).
+- **Frontend Auto Enhance workflow** — visible top-bar **Auto Enhance** button; status card in the right inspector and inline in Adjust with Amount slider, intent segmented control, Preserve scene mood, Protect faces & skin, locked Preserve texture & detail, Re-analyse, Pick neutral, Show analysis, Remove; analysis modal with scene cues, region/neutral confidence, protections, abstentions and all 18 decisions; Preferences popover + palette toggle for **Auto-enhance newly opened photos** (ON by default in localStorage); one-time import auto-run with one undo snapshot, stale guards, rollback on failure and an error toast with **Retry**; stage neutral picker with crosshair/hint; palette commands; undo/redo snapshots now include Auto Enhance metadata and persist it synchronously.
+- **Photographic-fidelity corpus + quality gates (issue #9)** — `tests/fixtures/photo_quality/` with 28 CC0 fixtures (22 deterministic procedural scenes + 6 real Wikimedia Commons CC0 photographs at ≤960 px), `manifest.json` with purpose, provenance, source page, author, licence and SHA-256; `scripts/make_quality_fixtures.py` generator/checker; `scripts/evaluate_quality_corpus.py` baseline metrics/report/review sheets; `tests/test_auto_enhance_quality.py`; measured thresholds and results in [docs/IMAGE_QUALITY_BENCHMARKS.md](docs/IMAGE_QUALITY_BENCHMARKS.md); machine-readable `docs/auto_enhance_baseline_v1.2.json`; human review artifacts in `docs/review/v1.2/` (28-fixture before/after sheets and native-pixel 100% crops).
+- **Photographic scopes (issue #10)** — pure `engine/scopes.py` (Rec.709 luma waveform, RGB parade with shared scale, Cb/Cr vectorscope; normalised 0–1 deterministic grids; no universal skin-tone line); `GET /api/projects/{pid}/scopes` with explicit `ScopesResponse`, labelled sampling regions (`image`, `mask:<id>`, `mask:visible`, `auto:subject|sky|skin|faces`), source-space label `8-bit sRGB (IEC 61966-2-1)`, empty/unknown-region validation, render-hash cache with `X-RasterGator-Cache: hit/miss`; right-inspector Scopes card with Waveform / RGB parade / Vectorscope tabs, region select, summary footer, expand button and palette-accessible large modal for narrow screens; pixels never mutate.
+- **Tests/tooling** — `tests/test_auto_enhance.py`, `tests/test_auto_enhance_api.py`, `tests/test_auto_enhance_quality.py`, `tests/test_scopes.py`; Playwright flows expanded from 3 to 6 (full Auto Enhance desktop/undo/amount/intent/picker/analysis/remove/preference-OFF flow, import failure + Retry, Scopes card/modal/regions/mobile). `scripts/benchmark_native.py` now profiles Auto Enhance analysis/plan/apply and scopes. No new heuristic kernels were ported to C++ (profile in benchmark doc); existing native apply/blend kernels serve the auto layer with Python fallback parity.
+
+### Changed
+
+- Version bumped to **1.2.0**; `/api/meta` now exposes `auto_enhance` defaults, intents, layer id and engine version; `Layer`/`StateUpdate` accept optional `auto_enhance`; PUT route reconciles metadata.
+- Undo/redo always syncs to the server after restoring a snapshot (fixes persistence of undo after direct-server actions such as Auto Enhance apply/remove); sync payload includes `auto_enhance` metadata.
+- Mobile top bar hides Focus and Prefs text buttons to keep room for Auto Enhance; Auto Enhance remains accessible in the toolbar, Adjust inline card and palette.
+
+### Performance (12-thread Windows host, MSVC 19.52, 1600×1067 demo)
+
+| Path | Python + NumPy/OpenCV | C++17 native | Speed-up |
+|---|---:|---:|---:|
+| `apply_adjustments` (Daylight) | 271.8 ms | 78.9 ms | 3.4× |
+| `blend_layer` overlay + mask | 131.4 ms | 5.3 ms | 24.9× |
+| Render 2 adjustment layers @1400 px | 492.5 ms | 122.0 ms | 4.0× |
+| Render 2 adjustment layers full-res | 605.8 ms | 195.3 ms | 3.1× |
+| Auto Enhance apply plan (full-res) | 177.4 ms | 51.3 ms | 3.5× |
+| Auto Enhance analyze (→1024 proxy, cached) | 261.3 ms | — | — |
+| Scopes waveform+parade+vectorscope @720 | 49.1 ms | — | — |
+
+### Notes
+
+- Auto Enhance is calibrated for 8-bit sRGB working sources; JPEG white balance is baked into pixels and RAW/HDR/ICC/wide-gamut accuracy remains issue #6.
+- Quality thresholds were written from the measured v1.2 baseline; the 6 real fixtures are CC0 Wikimedia Commons files with attribution recorded in the manifest and benchmark doc.
+- Native parity remains within established tolerances; Auto Enhance's native-parity test skips when the optional C++ module is not built.
+
 ## [1.1.0] — 2026-12-18
 
 **Theme: native C++17 core (Visual Studio) + Fluent UX.**
