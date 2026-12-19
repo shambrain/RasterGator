@@ -134,3 +134,38 @@ Success, warning and danger text colours also pass 4.5:1 on every theme's surfac
 20. Piepenbrock, C., Mayr, S., Mund, I., & Buchner, A. (2013). Positive display polarity is advantageous for both younger and older adults. *Ergonomics, 56*(7), 1116–1124. <https://doi.org/10.1080/00140139.2013.790485>
 21. Piepenbrock, C., Mayr, S., & Buchner, A. (2014). Positive display polarity is particularly advantageous for small character sizes: Implications for display design. *Human Factors* (PMID 25141597). <https://pubmed.ncbi.nlm.nih.gov/25141597/>
 22. W3C (2023). *Web Content Accessibility Guidelines (WCAG) 2.2.* <https://www.w3.org/TR/WCAG22/>
+
+
+## 8. Auto enhancement and photographic-fidelity product research (2026-12)
+
+This section distinguishes community anecdotes and feature requests from technical documentation. Reddit and forum discussions are directional signals, not representative surveys or proof of algorithmic performance.
+
+### 8.1 What photographers report
+
+| Source / date | Observed feedback | Product implication |
+|---|---|---|
+| [r/AskPhotography — “Am I missing something? Hitting auto in Lightroom”](https://www.reddit.com/r/AskPhotography/comments/1t4xjhu/am_i_missing_something_hitting_auto_in_lightroom/) · May 6, 2026 | Many participants use Auto for routine images and fast exports; others report overdone saturation/vibrance, excessive shadow/highlight recovery, texture/clarity or sharpening, and prefer manual control. Some explicitly want a strength control. | Auto should be a fast baseline, not a rigid style. Provide amount control, conservative defaults, clear undo and per-control refinement. |
+| [r/Lightroom — “Using Auto”](https://www.reddit.com/r/Lightroom/comments/1mqw3np/) · Aug 15, 2025 | Users describe Auto as a starting point, with some reducing saturation or rejecting the result because it is overdone or conflicts with a consistent personal look. | Separate Natural correction from creative looks. Keep Auto editable and preserve a user's existing aesthetic choices. |
+| [r/photography — natural skin tone in wedding editing](https://www.reddit.com/r/photography/comments/1sw0wnw/how_do_you_maintain_natural_skin_tone_in_wedding/) · Apr 26, 2026 | The discussion stresses subtle correction, balanced exposure and preserving real skin texture rather than heavy filters or smoothing. | Add face/skin protection to colour operations, but never beautify, blur or reconstruct skin. |
+| [r/Lightroom — batch editing skin tones](https://www.reddit.com/r/Lightroom/comments/1ximn0a/how_is_everyone_batch_editing_skin_tones/) · Oct 29, 2026 | A batch workflow discussion highlights that lighting/location differences complicate synchronising masks and skin adjustments; replies recommend separating lighting situations and making small corrections. | Scene grouping and per-image refinement matter. Do not blindly copy masks or identical correction values across different lighting conditions. |
+
+### 8.2 Feature-request and specialist-forum signals
+
+- [Adobe Lightroom feature request: Auto Edit inside individual masks](https://community.adobe.com/feature-requests-676/p-masking-add-auto-edit-option-within-individual-masks-in-lightroom-666153) · May 14, 2025. The request asks for subject/background/sky auto adjustments within a mask. The reply cautions that independently auto-normalising a dark background can make it brighter without considering the unmasked subject. **Implication:** region-aware controls are valuable, but region adjustments must be coordinated against the whole scene rather than histogram-normalised independently.
+- [darktable manual: Color calibration](https://darktable-org.github.io/dtdocs/en/module-reference/processing-modules/color-calibration/) · current development manual viewed Dec 2026. It distinguishes white balance (neutralising whites/greys) from chromatic adaptation, supports masked calibration, and separates technical white balance from creative colour grading. **Implication:** do not collapse neutral correction and look transfer into one heuristic.
+- [darktable manual: scopes](https://docs.darktable.org/usermanual/development/en/module-reference/utility-modules/shared/scopes/) · current development manual viewed Dec 2026. It documents histogram, waveform and RGB parade as exposure tools; it cautions that a universal vectorscope “skin tone line” is a flawed generalisation. **Implication:** waveform/RGB parade are useful candidates for issue #10, while skin colour should be judged from image/region context rather than a universal line.
+- [pixls.us: “Struggling with white balance — what’s your approach?”](https://discuss.pixls.us/t/struggling-with-white-balance-what-s-your-approach/59962) · Aug 17, 2026. Participants discuss using known daylight, camera Auto WB/as-shot values and selective colour calibration when needed. **Implication:** where there is no reliable neutral object or metadata, automatic white-balance confidence should remain low and the app should abstain rather than neutralise the scene.
+- [DPReview: Why do my indoor photos look orange or blue?](https://www.dpreview.com/learn/7452851724/why-do-my-indoor-photos-always-look-orange-or-blue/) · updated/crawled in 2026. It explains that white-balance correction is more reliable when a neutral object is present and that JPEG corrections have less latitude than RAW. **Implication:** make format/bit-depth limits explicit and avoid pretending a baked JPEG contains RAW white-balance latitude.
+
+### 8.3 Product opportunities ranked
+
+1. **One-click calibrated Auto Enhance (#8):** robust exposure, confidence-gated white balance, scene-mood preservation, skin/detail protection, explanation of decisions, amount control and import-only automatic application ON by default.
+2. **Photographic-fidelity test corpus (#9):** licensed real-photo fixtures, deterministic diagnostics, 100% crops and a documented human review gate.
+3. **Scopes (#10):** retain the histogram and add optional luma waveform and RGB parade; add vectorscope with clear colour-space labelling and no universal skin-line rule.
+4. **Coordinated regional correction:** let users request Auto for selected subject/sky/background masks, but optimise against scene-wide luminance and colour relationships to avoid cut-out or over-bright backgrounds.
+5. **Better region mattes:** investigate a higher-quality, appropriately licensed segmentation/matting model only if fixture benchmarks show a measurable improvement over the existing OpenCV/YOLO/Haar path.
+6. **Reference match safeguards:** separate technical balance from creative reference transfer; preserve skin and use spatially smooth, confidence-weighted corrections rather than blindly matching global Lab statistics.
+7. **Batch consistency:** reuse issue #2's batch workflow, but group photos by capture conditions and re-evaluate per-image exposure/WB/masks instead of copying one image's masks and corrections indiscriminately.
+8. **Colour-managed/high-bit-depth pipeline (#6):** RAW, 16-bit/float processing and embedded ICC profiles remain a major serious-photography gap, not something Auto Enhance should claim to solve before that work lands.
+
+These opportunities are product priorities inferred from the sources and the existing RasterGator architecture; community posts do not establish the prevalence of each request.
