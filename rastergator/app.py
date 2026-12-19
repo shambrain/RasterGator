@@ -389,6 +389,12 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 "source_hash": current_hash, "engine_version": ae_engine.ENGINE_VERSION,
             })
         res = analyze_original(store, pid, doc, analysis_cache)
+        if res["source_hash"] != current_hash:
+            raise HTTPException(409, detail={
+                "code": "stale_source",
+                "message": "Original source changed during analysis; re-analyse before applying",
+                "source_hash": res["source_hash"], "engine_version": ae_engine.ENGINE_VERSION,
+            })
         if body.analysis_id and body.analysis_id != res["analysis_id"]:
             raise HTTPException(409, detail={
                 "code": "stale_analysis",
@@ -434,7 +440,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
     # ------------------------------------------------------------------ photographic scopes (v1.2, issue #10)
     @app.get("/api/projects/{pid}/scopes", response_model=ScopesResponse)
-    def project_scopes(pid: str, region: str = Query(default="image"), max_dim: int = Query(default=720, ge=320, le=1280)):
+    def project_scopes(pid: str, region: str = Query(default="image", max_length=160), max_dim: int = Query(default=720, ge=320, le=1280)):
         doc = store.get(pid)
         region_key = (region or "image").strip()
         extra = f"scopes:{scopes_engine.SCOPE_VERSION}:{region_key}:{max_dim}"

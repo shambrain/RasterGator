@@ -139,7 +139,7 @@ class EnhanceWbPickRequest(BaseModel):
     x: float = Field(ge=0.0, le=1.0)
     y: float = Field(ge=0.0, le=1.0)
     radius: float = Field(default=0.03, ge=0.006, le=0.25)
-    layer_id: Optional[str] = None
+    layer_id: Optional[str] = Field(default=None, max_length=64)
     apply: bool = True
     strength: float = Field(default=0.85, ge=0.1, le=1.0)
 

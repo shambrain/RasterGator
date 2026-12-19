@@ -373,6 +373,8 @@ def test_white_balance_picker_corrects_neutral_sample_and_overwrites_safely(clie
     assert client.get(f"/api/projects/{sat['id']}").json()["layers"] == snap["layers"]
     bad_coords = client.post(f"/api/projects/{sat['id']}/enhance/wb-pick", json={"x": 1.4, "y": 0.5})
     assert bad_coords.status_code == 422
+    bad_layer = client.post(f"/api/projects/{sat['id']}/enhance/wb-pick", json={"x": 0.5, "y": 0.5, "layer_id": "l" * 200})
+    assert bad_layer.status_code == 422
 
 
 def test_analysis_cache_invalidates_on_engine_version_and_restores(client, monkeypatch):

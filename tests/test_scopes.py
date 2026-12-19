@@ -357,6 +357,7 @@ def test_scopes_region_sampling_masks_and_auto_regions(client):
     assert client.get(f"/api/projects/{pid}/scopes", params={"region": "nonsense"}).status_code == 400
     assert client.get(f"/api/projects/{pid}/scopes", params={"region": "auto:unicorn"}).status_code == 400
     assert client.get(f"/api/projects/{pid}/scopes", params={"region": "mask:missing_xyz"}).status_code == 404
+    assert client.get(f"/api/projects/{pid}/scopes", params={"region": "mask:" + "x" * 200}).status_code == 422
     assert client.get(f"/api/projects/{pid}/scopes", params={"max_dim": 50}).status_code == 422
 
 

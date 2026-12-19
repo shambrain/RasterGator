@@ -1232,9 +1232,12 @@ async function applyAutoEnhance({ prefs = null, source = 'toolbar' } = {}) {
       if (pushed) popHistory();
       ui.aeBusy = false; setAeBusyUi(false);
       renderAll();
-      const retryPrefs = usePrefs, retrySource = source;
+      const retryPrefs = usePrefs, retrySource = source, retryProjectId = startId;
       toast(`Auto Enhance could not finish: ${e.message}. Your photo is unchanged.`, 'error', 9000,
-        { label: 'Retry', run: () => applyAutoEnhance({ prefs: retryPrefs, source: retrySource }) });
+        { label: 'Retry', run: () => {
+          if (!state || state.id !== retryProjectId) { toast('Open that project to retry Auto Enhance.', 'info'); return; }
+          return applyAutoEnhance({ prefs: retryPrefs, source: retrySource });
+        } });
     }
     return false;
   } finally {
@@ -1274,7 +1277,10 @@ async function removeAutoEnhance() {
       if (pushed) popHistory();
       ui.aeBusy = false; setAeBusyUi(false);
       renderAll();
-      toast(`Could not remove Auto Enhance: ${e.message}`, 'error', 8000, { label: 'Retry', run: () => removeAutoEnhance() });
+      toast(`Could not remove Auto Enhance: ${e.message}`, 'error', 8000, { label: 'Retry', run: () => {
+        if (!state || state.id !== startId) { toast('Open that project to retry removing Auto Enhance.', 'info'); return; }
+        return removeAutoEnhance();
+      } });
     }
   } finally {
     if (state && state.id === startId) { ui.aeBusy = false; setAeBusyUi(false); updateChrome(); renderAeCard(); }
