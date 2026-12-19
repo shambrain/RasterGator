@@ -15,7 +15,7 @@ This page is the single source of truth for **what exists today, how it is verif
 | Desktop / mobile | 4-column desktop, responsive tablet, phone drawer with pinch & double-tap zoom; 6 themes; verified WCAG AA text contrast |
 | Data | Local only: `data/projects/<id>/project.json`, `assets/`, `masks/`, `thumb.jpg`, and `history/` (immutable `.json.gz` revisions, `index.json` + backup, named `snapshots/index.json`, `pending/` transaction journals); no account, cloud, telemetry or CDN |
 | Model | Bundled YOLOv8n ONNX (12.4 MB, Ultralytics AGPL-3.0) for on-device object detection |
-| Automated tests | **138 passed, 1 skipped** with native built (local) + **110 passed, 29 skipped** pure-Python fallback + **8 Playwright browser flows** passed (optional `RG_E2E=1`, desktop + mobile, including persistent-history backend restart scenario) |
+| Automated tests | **140 passed, 1 skipped** with native built (local) + **112 passed, 29 skipped** pure-Python fallback + **8 Playwright browser flows** passed (optional `RG_E2E=1`, desktop + mobile, including persistent-history backend restart scenario) |
 | CI | GitHub Actions on Ubuntu + Windows, Python 3.11 — fallback tests → native build (GCC / MSVC) → native tests → boot check. **Green** on PR #11 runs [50488839459](https://github.com/shambrain/RasterGator/actions/runs/50488839459), [50489329037](https://github.com/shambrain/RasterGator/actions/runs/50489329037) and [50491320884](https://github.com/shambrain/RasterGator/actions/runs/50491320884) (latest verified code commit `d0dc5fa`: Ubuntu 1m49s, Windows 3m27s). Later review/test-only commits re-run the same workflow; live status is on PR #11 checks. |
 | Native benchmark (12 threads, MSVC 19.52, 1600×1067) | Adjustments **3.4×**, overlay blend **24.9×**, 2-layer preview **4.0×**, full-res export **3.1×**, Auto Enhance apply plan **3.5×** vs Python reference; analysis 261 ms, plan 0.04 ms, scopes@720 49 ms |
 | Code size (approx.) | Backend Python ~2.8k lines · native C++/CMake 0.8k · frontend JS/CSS/HTML ~3.6k · tests ~3.8k Python · docs ~2.2k Markdown + 28 CC0 fixtures |
@@ -107,8 +107,8 @@ This page is the single source of truth for **what exists today, how it is verif
 
 ```powershell
 # From the repo root, with .venv Python 3.11
-.venv\Scripts\python.exe -m pytest -q                       # native built: 138 passed, 1 skipped (E2E)
-$env:RASTERGATOR_NATIVE="0"; .venv\Scripts\python.exe -m pytest -q   # fallback: 110 passed, 29 skipped
+.venv\Scripts\python.exe -m pytest -q                       # native built: 140 passed, 1 skipped (E2E)
+$env:RASTERGATOR_NATIVE="0"; .venv\Scripts\python.exe -m pytest -q   # fallback: 112 passed, 29 skipped
 Remove-Item Env:RASTERGATOR_NATIVE
 $env:RG_E2E="1"; .venv\Scripts\python.exe -m pytest tests/e2e -q     # 8 passed
 .venv\Scripts\python.exe scripts\benchmark_history.py        # history latency/memory/disk table
@@ -117,8 +117,8 @@ $env:RG_E2E="1"; .venv\Scripts\python.exe -m pytest tests/e2e -q     # 8 passed
 
 Current evidence (2026-12-19, v1.2 local verification):
 
-- **Native suite:** `138 passed, 1 skipped` in ~46 s (includes 19 history core tests, 11 history API tests, Auto Enhance pure/API/quality, 21 scopes tests, native parity + Auto Enhance native-plan parity).
-- **Fallback suite (`RASTERGATOR_NATIVE=0`):** `110 passed, 29 skipped` in ~48 s.
+- **Native suite:** `140 passed, 1 skipped` in ~46 s (includes 21 history core tests, 11 history API tests, Auto Enhance pure/API/quality, 21 scopes tests, native parity + Auto Enhance native-plan parity).
+- **Fallback suite (`RASTERGATOR_NATIVE=0`):** `112 passed, 29 skipped` in ~48 s.
 - **Playwright (`RG_E2E=1`):** `8 passed` (~60 s) - original desktop/layer-drag/mobile flows, Auto Enhance full flow, import-failure retry, scopes desktop/mobile, and persistent-history desktop/mobile scenario (import, Auto Enhance, grouped slider autosave, sky mask, named snapshot, sky opacity, reload, snapshot restore, layer/mask verification, undo/redo, snapshot create/rename/delete, backend restart, remaining timeline/snapshot restore).
 - **Fixture integrity:** `scripts/make_quality_fixtures.py --check` → `28 files`, all CC0, SHA-256 verified.
 - **Quality baseline:** `docs/auto_enhance_baseline_v1.2.json` (28 fixtures, analysis + plan + metrics + output hashes, fallback path of record) and review sheets in `docs/review/v1.2/`; human 100% crop pass recorded in [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).

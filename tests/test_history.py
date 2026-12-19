@@ -642,6 +642,52 @@ def test_snapshot_index_structural_corruption_falls_back_to_backup_and_repairs_p
     assert isinstance(backup.get("snapshots"), list) and backup["snapshots"][0]["snapshot_id"] == keep["snapshot_id"]
 
 
+def test_missing_index_rebuilds_existing_snapshots_and_pins_instead_of_baseline(tmp_path):
+    store, hm, doc = _setup(tmp_path)
+    pid = doc["id"]
+    pinned_rev = doc["_history"]["head_revision_id"]
+    snap = hm.create_snapshot(pid, "Surviving pin")["snapshot"]
+    _edit_exposure(store, hm, pid, 0.6, operation="adjustment", label="Second revision")
+    head_before = store.get(pid)["_history"]["head_revision_id"]
+    idx = hm._index_path(pid)
+    bak = hm._backup_index_path(pid)
+    os.remove(idx)
+    if os.path.exists(bak):
+        os.remove(bak)
+    # Index vanished entirely while revision snapshots and named-snapshot pointers remain.
+    hm2 = HistoryManager(store)
+    hist = hm2.list_history(pid)
+    assert hist["total"] == 2
+    assert hist["head_revision_id"] == head_before
+    assert {r["revision_id"] for r in hist["revisions"]} == {pinned_rev, head_before}
+    assert all(r["operation"] != "history_started" for r in hist["revisions"])
+    snaps = hm2.list_snapshots(pid)
+    assert snaps["total"] == 1 and snaps["snapshots"][0]["snapshot_id"] == snap["snapshot_id"]
+    restored = hm2.restore_snapshot(pid, snap["snapshot_id"])
+    assert restored["changed"] is True
+    assert restored["project"]["layers"][0]["adjustments"]["exposure"] == 0
+
+
+def test_future_snapshot_schema_blocks_commits_instead_of_pruning_pins(tmp_path):
+    store, hm, doc = _setup(tmp_path, max_unpinned_revisions=1)
+    pid = doc["id"]
+    pinned_rev = doc["_history"]["head_revision_id"]
+    hm.create_snapshot(pid, "Must stay pinned")
+    _edit_exposure(store, hm, pid, 0.25, operation="adjustment", label="Pinned edit")
+    future = {"schema_version": 99, "project_id": pid, "snapshots": []}
+    spath = hm._snap_index_path(pid)
+    open(spath, "w", encoding="utf-8").write(json.dumps(future))
+    before = store.get(pid)
+    with pytest.raises(history_mod.HistorySchemaError):
+        _edit_exposure(store, hm, pid, 0.9, operation="adjustment", label="Must be refused")
+    after = store.get(pid)
+    assert after["_history"]["head_revision_id"] == before["_history"]["head_revision_id"]
+    assert after["layers"][0]["adjustments"]["exposure"] == 0.25
+    assert json.loads(open(spath, encoding="utf-8").read()) == future
+    # No compaction removed the pinned revision or corrupted the snapshot files.
+    assert any(r["revision_id"] == pinned_rev for r in hm._load_index_locked(pid, after)["revisions"])
+
+
 def test_deterministic_gzip_and_snapshot_envelope(tmp_path):
     store, hm, doc = _setup(tmp_path)
     pid = doc["id"]

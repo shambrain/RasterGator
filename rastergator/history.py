@@ -1170,6 +1170,21 @@ class HistoryManager:
                                              created_at=doc.get("created_at"), validate_dependencies=True)
             return saved
 
+    def _has_history_artifacts_locked(self, pid: str) -> bool:
+        rdir = self._revisions_dir(pid)
+        if os.path.isdir(rdir) and any(n.endswith(".json.gz") for n in os.listdir(rdir)):
+            return True
+        if os.path.exists(self._backup_index_path(pid)):
+            return True
+        for path in (self._snap_index_path(pid), self._snap_backup_path(pid)):
+            try:
+                obj = self._read_json_file(path)
+                if isinstance(obj, dict) and isinstance(obj.get("snapshots"), list) and len(obj["snapshots"]) > 0:
+                    return True
+            except Exception:
+                pass
+        return False
+
     def ensure_initialized(self, pid: str, doc: dict | None = None) -> tuple[dict, dict]:
         with self._lock(pid):
             self._validate_pid(pid)
@@ -1177,6 +1192,14 @@ class HistoryManager:
                 doc = self.store.get(pid)
             self.recover_if_needed(pid)
             if not os.path.exists(self._index_path(pid)):
+                # If surviving history artifacts exist (revisions, backup manifest or named snapshot pointers),
+                # rebuild them instead of misclassifying the project as legacy and creating a fresh baseline.
+                if self._has_history_artifacts_locked(pid):
+                    rebuilt = self._load_index_locked(pid, doc)
+                    if rebuilt.get("revisions"):
+                        if not os.path.exists(self._snap_index_path(pid)):
+                            self._write_snapshots(pid, {"schema_version": HISTORY_SCHEMA_VERSION, "project_id": pid, "snapshots": []})
+                        return doc, rebuilt
                 # Existing v1.0-v1.2 projects get exactly one migration baseline; no fabricated history.
                 saved, _ = self._bootstrap_locked(pid, doc, operation="history_started", label="History started",
                                                  created_at=now_iso(), validate_dependencies=False)
@@ -1418,6 +1441,9 @@ class HistoryManager:
     def _pinned_revision_ids_locked(self, pid: str) -> set[str]:
         try:
             snaps = self._load_snapshots_locked(pid)["snapshots"]
+        except HistorySchemaError:
+            # Future snapshot-index schema: never treat unreadable pins as unpinned and prune them.
+            raise
         except Exception:
             snaps = []
         return {s["revision_id"] for s in snaps}

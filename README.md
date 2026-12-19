@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/shambrain/RasterGator?label=release&color=0b3dff)](https://github.com/shambrain/RasterGator/releases)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Native](https://img.shields.io/badge/native-C%2B17%20%C2%B7%20MSVC%20%2F%20CMake-6f42c1)](native/README.md)
-[![Tests](https://img.shields.io/badge/tests-138%20native%20%C2%B7%20110%20fallback%20%C2%B7%208%20E2E-2ea043)](#testing)
+[![Tests](https://img.shields.io/badge/tests-140%20native%20%C2%B7%20112%20fallback%20%C2%B7%208%20E2E-2ea043)](#testing)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **Calm, capable photo editing — local, private and non-destructive.**
@@ -23,7 +23,7 @@
 | Stack | Python 3.11 · FastAPI · NumPy / OpenCV / Pillow · **C++17 native kernels** (pybind11 + CMake + Visual Studio) · dependency-free ES-module SPA |
 | Storage & privacy | Local files only (`data/projects/<id>/project.json`, assets, masks, thumbnails, `history/` revisions and named snapshot index). No accounts, cloud, telemetry or CDN |
 | Platforms | Windows (one-step launchers + Visual Studio native build), macOS, Linux; responsive desktop / tablet / phone UI |
-| Tests | **138** with native C++ core (1 skipped) · **110** pure-Python fallback (29 native tests skipped) · **8** optional Playwright flows · 28-fixture CC0 quality corpus · persistent-history failure/recovery suite |
+| Tests | **140** with native C++ core (1 skipped) · **112** pure-Python fallback (29 native tests skipped) · **8** optional Playwright flows · 28-fixture CC0 quality corpus · persistent-history failure/recovery suite |
 | License | MIT for project code · YOLOv8n model + dependencies noted in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 
 RasterGator 1.3 is a complete local-first photo editor with a deliberately simple, Fluent-inspired frontend and a real Python + C++17 image-processing backend. Layers, precise masks, sky replacement, colour-reference matching, retouching, calibrated one-click **Auto Enhance** and photographic **scopes** all run on your computer. No accounts, no subscriptions, no cloud, no telemetry.
@@ -48,7 +48,7 @@ The hot pixel kernels ship as an optional native **C++17 extension built with Vi
 - **Named snapshots & retention.** Duplicate snapshot names are allowed; IDs are internal. Snapshots pin revisions, so compaction keeps them while trimming ordinary revisions (default latest 100), enforcing a 100-snapshot limit and a 50 MiB per-project revision-data budget. Compaction never deletes assets or masks and reports over-budget pinned histories instead of deleting snapshots.
 - **History interface.** Right-inspector History card; modal timeline (newest first, paginated) and named-snapshot section; inspect a revision before explicitly restoring it; create/rename/restore/delete snapshots via accessible dialogs with focus trapping/restoration, Escape dismissal and ARIA labels; mobile layout fits 390 px. `Ctrl+K` commands: Open Revision History, Create Named Snapshot, Restore Previous Revision.
 - **Measured (`scripts/benchmark_history.py`, 800×600 layered project with 5 layers, 3 masks, Auto Enhance metadata and 15 commits):** revision capture median **79.7 ms** (incl. project save/thumbnail), snapshot compression median **0.12 ms**, history list median **3.3 ms** (17 revisions), named-snapshot create **9.0 ms**, restore **49.4 ms** median, startup recovery **2.2 ms**, **~1.0 KB** history growth per small synthetic commit, and **~68 KB** peak traced memory to list 200 revisions. See [docs/HISTORY_FORMAT.md](docs/HISTORY_FORMAT.md).
-- **Verification:** fallback **110 passed, 29 skipped**; native **138 passed, 1 skipped**; Playwright **8 passed** including the desktop/mobile edit → snapshot → sky → reload → restore → undo/redo → snapshot rename/delete → backend-restart scenario. Crash/failure injection covers journal/save/index failures, orphan cleanup, corrupt index/backup rebuild, corrupt single-revision isolation, missing mask/retouch asset refusal, quota overruns and stale-head 409 conflicts.
+- **Verification:** fallback **112 passed, 29 skipped**; native **140 passed, 1 skipped**; Playwright **8 passed** including the desktop/mobile edit → snapshot → sky → reload → restore → undo/redo → snapshot rename/delete → backend-restart scenario. Crash/failure injection covers journal/save/index failures, orphan cleanup, corrupt index/backup rebuild, corrupt single-revision isolation, missing mask/retouch asset refusal, quota overruns and stale-head 409 conflicts.
 
 ## What's new in 1.2 — calibrated image quality
 
@@ -255,7 +255,7 @@ scripts/make_quality_fixtures.py    regenerates 22 procedural quality scenes; ve
 scripts/evaluate_quality_corpus.py  baseline metrics, before/after images, review sheets, 100% crops
 scripts/benchmark_native.py         Python reference vs C++17 micro-benchmark (incl. Auto Enhance/scopes)
 scripts/benchmark_history.py        revision capture, snapshot/restore, recovery, memory and disk-growth benchmark
-tests/                              pytest backend suite: 110 fallback / 134 with native core (history tests included)
+tests/                              pytest backend suite: 112 fallback / 140 with native core (history tests included)
 tests/fixtures/photo_quality/       28 CC0 fixtures + manifest (purpose, provenance, licence, SHA-256)
 tests/e2e/                          optional Playwright browser tests (8 flows incl. persistent-history restart scenario)
 docs/HISTORY_FORMAT.md              persistent revision/snapshot storage, transaction, recovery and API contract
@@ -287,14 +287,14 @@ requirements-dev.txt                + pytest, httpx, playwright
 ## Testing
 
 ```bash
-# Backend + API + quality + scopes + history suite (110 passed, 29 native tests skipped in fallback)
+# Backend + API + quality + scopes + history suite (112 passed, 29 native tests skipped in fallback)
 pip install -r requirements-dev.txt
 python -m pytest -q
 
 # Force pure-Python fallback explicitly
 # PowerShell: $env:RASTERGATOR_NATIVE="0"; python -m pytest -q
 
-# Build native kernels, then run everything including native parity (138 passed, 1 skipped)
+# Build native kernels, then run everything including native parity (140 passed, 1 skipped)
 .\native\build.ps1             # Windows
 ./native/build.sh              # macOS / Linux
 python -m pytest -q
