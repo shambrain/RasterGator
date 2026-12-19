@@ -1,6 +1,6 @@
 # RasterGator — progress & analysis dashboard
 
-_Last updated: 2026-12-19 · version 1.2.0 · branch `feat/v1.2-auto-enhance` → PR to `main`_
+_Last updated: 2026-12-19 · version 1.2.0 · branch `feat/v1.2-auto-enhance` → PR #11 to `main`_
 
 This page is the single source of truth for **what exists today, how it is verified, what is still rough, and what comes next**. It is written so a reviewer, collaborator or future session can assess the project quickly and pick up work without re-reading the whole codebase.
 
@@ -16,7 +16,7 @@ This page is the single source of truth for **what exists today, how it is verif
 | Data | Local only: `data/projects/<id>/project.json`, `assets/`, `masks/`, `thumb.jpg`; no account, cloud, telemetry or CDN |
 | Model | Bundled YOLOv8n ONNX (12.4 MB, Ultralytics AGPL-3.0) for on-device object detection |
 | Automated tests | **93 passed, 1 skipped** with native built (local; 39 existing + new Auto Enhance/scopes/quality) · **65 passed, 29 skipped** pure-Python fallback · **6 Playwright browser flows** passed (optional `RG_E2E=1`, desktop + mobile) |
-| CI | GitHub Actions on Ubuntu + Windows, Python 3.11 — fallback tests → native build (GCC / MSVC) → native tests → boot check. **Green** on `e1e95be` (run 50336114882) and on this docs update |
+| CI | GitHub Actions on Ubuntu + Windows, Python 3.11 — fallback tests → native build (GCC / MSVC) → native tests → boot check. **Green** on PR #11 run [50488839459](https://github.com/shambrain/RasterGator/actions/runs/50488839459): Ubuntu 1m40s + Windows 4m26s, all steps passed (including native build + parity and boot check). |
 | Native benchmark (12 threads, MSVC 19.52, 1600×1067) | Adjustments **3.4×**, overlay blend **24.9×**, 2-layer preview **4.0×**, full-res export **3.1×**, Auto Enhance apply plan **3.5×** vs Python reference; analysis 261 ms, plan 0.04 ms, scopes@720 49 ms |
 | Code size (approx.) | Backend Python ~2.8k lines · native C++/CMake 0.8k · frontend JS/CSS/HTML ~3.6k · tests ~3.8k Python · docs ~2.2k Markdown + 28 CC0 fixtures |
 | License | MIT for project code; third-party notices in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) |
@@ -121,7 +121,7 @@ Current evidence (2026-12-19, v1.2 local verification):
 - **Fixture integrity:** `scripts/make_quality_fixtures.py --check` → `28 files`, all CC0, SHA-256 verified.
 - **Quality baseline:** `docs/auto_enhance_baseline_v1.2.json` (28 fixtures, analysis + plan + metrics + output hashes, fallback path of record) and review sheets in `docs/review/v1.2/`; human 100% crop pass recorded in [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).
 - **Benchmark (12 threads, MSVC 19.52):** `apply_adjustments` 271.8→78.9 ms (3.4×), overlay blend 131.4→5.3 ms (24.9×), 2-layer render @1400 492.5→122.0 ms (4.0×), full-res 605.8→195.3 ms (3.1×), Auto Enhance apply plan 177.4→51.3 ms (3.5×), analyze 261.3 ms, plan 0.04 ms, scopes@720 49.1 ms.
-- **CI:** existing 1.1 runs green on Ubuntu + Windows (fallback → native build → native tests → boot check). v1.2 branch CI is run on push/PR; see PR checks (record run ids here after merge).
+- **CI:** PR #11 run [50488839459](https://github.com/shambrain/RasterGator/actions/runs/50488839459) is **green on Ubuntu and Windows** (fallback tests → native build via GCC/MSVC → native tests → boot check); Ubuntu 1m40s, Windows 4m26s. Earlier 1.1 runs also green.
 - **Manual/automation probes:** import Auto Enhance ON by default, one undo removes it, redo/undo persists metadata to server, Amount/Intent/toggles re-plan without stacking, picker marks manual edit, analysis modal shows 18 decisions, Remove/undo/toolbar re-apply, preference OFF leaves new imports untouched, failure toast Retry succeeds with clean project; scopes tabs/regions/modal/mobile fit with no console errors.
 - **Contrast check:** unchanged six themes still pass 4.5:1 for key text pairs (RESEARCH.md).
 - **Responsive no-overflow checks:** 1440, 1280, 768, 740×360, 390×844, 360×780 (E2E covers 390×844 and 740×360 after v1.2 additions).
