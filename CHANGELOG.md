@@ -24,6 +24,15 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 - **Migration** - API-created projects get an `import` baseline; existing v1.0-v1.2 projects without `history/` get exactly one `history_started` baseline labelled "History started" preserving Auto Enhance metadata, masks, transforms and original source bytes. Migration is idempotent and never fabricates prior edits.
 - **Tests** - `tests/test_history.py` (15) and `tests/test_history_api.py` (10) covering deterministic hashing/compression, dedupe, grouping, A→B→C→restore→D semantics, stale-head 409, missing mask/retouch dependencies, corrupt index rebuild, single-revision corruption isolation, failure injection at journal/save/index/cleanup boundaries, orphan cleanup, retention/pins/quota overrun, migration, snapshot validation/CRUD, all server mutation categories, restart persistence and interrupted-index recovery on a new app instance. Playwright adds a desktop+mobile full scenario including backend restart recovery. `scripts/benchmark_history.py` measures latency, memory and disk growth.
 
+### Fixed (review hardening)
+
+- **Coalesced recovery:** a pending coalesced snapshot whose project marker committed now replaces the older metadata for the same revision ID during recovery, clearing the journal and exposing the latest editable state instead of repeating the guard failure.
+- **Quota cleanup:** quota-overrun rejections remove staged/new snapshot files before raising, so repeated retries do not leave orphan disk usage.
+- **Uncommitted snapshot isolation:** rebuilding a corrupt manifest follows the committed head chain, pinned snapshot pointers and backup manifest references, ignoring uncommitted `.json.gz` files written before a crash.
+- **Project-name normalization:** revision state uses the same `ProjectStore` name sanitization before hashing/capture, so project renames containing `/`, `:`, etc. keep `project.json`, the history marker and snapshots consistent.
+- **Malformed manifest rebuild:** structurally malformed history indexes (valid JSON with bad entries/head) are rebuilt from immutable snapshots instead of being misclassified as future schemas; future schema indexes still fail safely without being overwritten.
+- **Snapshot-index backup fallback:** structural corruption of `snapshots/index.json` falls back to its valid backup and repairs the primary, preserving pinned revisions across compaction; malformed individual snapshot records are still rejected/salvaged without poisoning good records.
+
 ### Changed
 
 - Version bumped to **1.3.0**; `project.json` now carries the internal `_history` commit marker; `StateUpdate` accepts optional history metadata while remaining backward-compatible with older API clients.
@@ -47,7 +56,7 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 
 ### Verification
 
-- Pure-Python fallback: **106 passed, 29 skipped**; native MSVC: **134 passed, 1 skipped**; Playwright: **8 passed** (desktop + mobile persistent-history scenario including backend restart and existing v1.2 flows). CI on Ubuntu + Windows is recorded on the v1.3 pull request.
+- Pure-Python fallback: **110 passed, 29 skipped**; native MSVC: **138 passed, 1 skipped**; Playwright: **8 passed** (desktop + mobile persistent-history scenario including backend restart and existing v1.2 flows). CI on Ubuntu + Windows is recorded on the v1.3 pull request.
 
 ## [1.2.0] — 2026-12-19
 

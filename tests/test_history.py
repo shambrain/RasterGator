@@ -357,6 +357,9 @@ def test_quota_overrun_rejects_commit_without_quota_side_effects(tmp_path):
     assert hm.list_snapshots(pid)["total"] == 1
     # Existing usage is below budget; rejection happened because pinned + new snapshot would exceed it.
     assert hm.list_history(pid)["retention"]["over_budget"] is False
+    # No orphan snapshot or staging file was left behind by the rejected commit/retries.
+    assert len(os.listdir(hm._revisions_dir(pid))) == 1
+    assert [n for n in os.listdir(hm._pending_dir(pid))] == []
 
 
 def test_over_budget_state_is_reported_without_deleting_snapshots(tmp_path):
@@ -515,6 +518,128 @@ def test_crash_recovery_at_commit_boundaries(tmp_path, monkeypatch):
     assert not os.path.exists(orphan)
     assert hm2.list_history(pid)["total"] == before_total
     assert not os.path.exists(hm2._journal_path(pid, "txn_" + "a" * 32))
+
+
+def test_coalesced_recovery_rolls_index_forward_over_old_head(tmp_path, monkeypatch):
+    store, hm, doc = _setup(tmp_path)
+    pid = doc["id"]
+    first = store.get(pid)
+    first["layers"][0]["adjustments"]["exposure"] = 0.1
+    hm.commit_state(pid, first, operation="adjustment", label="Drag active", operation_id="drag-recover", finalize=False)
+    head = store.get(pid)["_history"]["head_revision_id"]
+    second = store.get(pid)
+    second["layers"][0]["adjustments"]["exposure"] = 0.2
+    real_replace = os.replace
+
+    def fail_coalesced_snapshot_replace(src, dst):
+        if str(src).replace("\\", "/").endswith(".snapshot") and "/history/revisions/" in str(dst).replace("\\", "/"):
+            raise OSError("simulated crash before coalesced snapshot replace")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(history_mod.os, "replace", fail_coalesced_snapshot_replace)
+    with pytest.raises(OSError):
+        hm.commit_state(pid, second, operation="adjustment", label="Drag final", operation_id="drag-recover", finalize=True)
+    monkeypatch.undo()
+    # Project marker already points at the coalesced new state; the old snapshot/index entry and staged file remain.
+    saved = store.get(pid)
+    assert saved["layers"][0]["adjustments"]["exposure"] == 0.2
+    assert saved["_history"]["head_revision_id"] == head
+    assert [n for n in os.listdir(hm._pending_dir(pid)) if n.endswith(".json")]
+    assert [n for n in os.listdir(hm._pending_dir(pid)) if n.endswith(".snapshot")]
+    # A fresh manager recovers the coalesced snapshot and replaces the old metadata for the same revision ID.
+    hm2 = HistoryManager(store)
+    rec = hm2.recover_project(pid)
+    assert rec["recovered"] is True
+    hist = hm2.list_history(pid)
+    assert hist["total"] == 2 and hist["head_revision_id"] == head
+    rev = hist["revisions"][0]
+    assert rev["revision_id"] == head and rev["state_hash"] == saved["_history"]["state_hash"]
+    assert rev["finalized"] is True and rev["label"] == "Drag final"
+    detail = hm2.get_revision(pid, head)
+    assert detail["available"] is True and detail["state"]["layers"][0]["adjustments"]["exposure"] == 0.2
+    assert not [n for n in os.listdir(hm2._pending_dir(pid)) if n.endswith(".json") or n.endswith(".snapshot")]
+
+
+def test_project_name_is_normalized_before_snapshot_hashing(tmp_path):
+    store, hm, doc = _setup(tmp_path)
+    pid = doc["id"]
+    edited = store.get(pid)
+    edited["name"] = "  Client / Final: Edit?  "
+    res = hm.commit_state(pid, edited, operation="adjustment", label="Rename with unsafe chars")
+    safe = "Client Final Edit"
+    assert res["changed"] is True
+    saved = store.get(pid)
+    assert saved["name"] == safe
+    assert res["revision"]["state_hash"] == saved["_history"]["state_hash"]
+    detail = hm.get_revision(pid, res["revision"]["revision_id"])
+    assert detail["state"]["name"] == safe
+    # Submitting the already-sanitized name is a deduplicated no-op.
+    again = hm.commit_state(pid, saved, operation="adjustment", label="Already normalized")
+    assert again["changed"] is False
+    assert hm.list_history(pid)["total"] == 2
+    # Restoring a revision that stored a sanitized name writes the sanitized name into project.json too.
+    restored = hm.restore_revision(pid, res["revision"]["revision_id"])
+    assert restored["project"]["name"] == safe
+
+
+def test_uncommitted_snapshot_is_excluded_when_rebuilding_malformed_index(tmp_path):
+    store, hm, doc = _setup(tmp_path)
+    pid = doc["id"]
+    rev1 = doc["_history"]["head_revision_id"]
+    _edit_exposure(store, hm, pid, 0.4, operation="adjustment", label="Committed B")
+    rev2 = store.get(pid)["_history"]["head_revision_id"]
+    # A crash after snapshot rename but before journal creation leaves a valid .json.gz file not backed by a commit.
+    orphan_id = "rev_" + "f" * 32
+    orphan_state = editable_state(store.get(pid))
+    orphan_state["layers"][0]["adjustments"]["exposure"] = 4.0
+    _env, comp, _sh, checksum = hm._build_envelope(
+        pid, orphan_state, revision_id=orphan_id, sequence=999, parent_revision_id=rev2,
+        created_at="2026-12-19T00:00:00Z", label="Uncommitted orphan", operation="adjustment",
+        operation_id="orphan-op", restored_from_revision_id=None, finalized=True)
+    orphan_path = os.path.join(hm._revisions_dir(pid), f"{orphan_id}.json.gz")
+    open(orphan_path, "wb").write(comp)
+    # Valid JSON but structurally malformed manifest (bad revision list) must rebuild, not return unsupported-schema.
+    idx_path = hm._index_path(pid)
+    malformed = {"schema_version": 1, "project_id": pid, "head_revision_id": rev2,
+                 "revisions": [{"revision_id": "bad"}]}
+    open(idx_path, "w", encoding="utf-8").write(json.dumps(malformed))
+    hm2 = HistoryManager(store)
+    hist = hm2.list_history(pid)
+    ids = {r["revision_id"] for r in hist["revisions"]}
+    assert hist["total"] == 2 and hist["head_revision_id"] == rev2
+    assert ids == {rev1, rev2} and orphan_id not in ids
+    assert open(orphan_path, "rb").read() == comp  # preserved, not exposed or deleted
+    assert any("Uncommitted snapshot" in s for s in hist["recovery"]["issues"])
+
+
+def test_snapshot_index_structural_corruption_falls_back_to_backup_and_repairs_primary(tmp_path):
+    store, hm, doc = _setup(tmp_path)
+    pid = doc["id"]
+    pinned_rev = doc["_history"]["head_revision_id"]
+    keep = hm.create_snapshot(pid, "Pinned keep")["snapshot"]
+    second = hm.create_snapshot(pid, "Second pointer")["snapshot"]
+    # Backup exists from writing the second snapshot; corrupt the primary structurally (valid JSON, bad shape).
+    snap_path = os.path.join(hm.history_dir(pid), "snapshots", "index.json")
+    open(snap_path, "w", encoding="utf-8").write(json.dumps({"schema_version": 1, "project_id": pid, "snapshots": "broken"}))
+    hm2 = HistoryManager(store, max_unpinned_revisions=1)
+    snaps = hm2.list_snapshots(pid)
+    # Backup was the one-snapshot version (Pinned keep); it must be used instead of returning an empty list.
+    assert snaps["total"] == 1
+    assert snaps["snapshots"][0]["snapshot_id"] == keep["snapshot_id"]
+    assert snaps["snapshots"][0]["name"] == "Pinned keep"
+    assert any("backup" in s.lower() for s in snaps["recovery"]["issues"])
+    # Primary was repaired from the backup, and the pinned revision survives retention pressure.
+    repaired = json.loads(open(snap_path, encoding="utf-8").read())
+    assert repaired["snapshots"][0]["snapshot_id"] == keep["snapshot_id"]
+    _edit_exposure(store, hm2, pid, 0.3, operation="adjustment", label="After pin 1")
+    _edit_exposure(store, hm2, pid, 0.5, operation="adjustment", label="After pin 2")
+    hist = hm2.list_history(pid, limit=200)
+    assert pinned_rev in {r["revision_id"] for r in hist["revisions"]}
+    assert next(r for r in hist["revisions"] if r["revision_id"] == pinned_rev)["pinned"] is True
+    # A subsequent snapshot write still leaves a valid backup and never backs up malformed JSON over it.
+    hm2.create_snapshot(pid, "After repair")
+    backup = json.loads(open(os.path.join(hm.history_dir(pid), "snapshots", "index.json.bak"), encoding="utf-8").read())
+    assert isinstance(backup.get("snapshots"), list) and backup["snapshots"][0]["snapshot_id"] == keep["snapshot_id"]
 
 
 def test_deterministic_gzip_and_snapshot_envelope(tmp_path):

@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .engine import pipeline
+from .store import _safe_name
 
 try:  # Pydantic models are optional at import time but available in the application.
     from .models import Layer, Transform
@@ -279,7 +280,7 @@ def editable_state(doc: dict) -> dict:
     if selected is None and layers:
         selected = layers[0].get("id")
     state = {
-        "name": re.sub(r"\s+", " ", str(doc.get("name", "Untitled") or "Untitled").strip())[:100] or "Untitled",
+        "name": _safe_name(str(doc.get("name") or "Untitled"), "Untitled"),
         "layers": layers,
         "selected_layer": selected,
         "transform": _normalize_transform(doc.get("transform")),
@@ -319,7 +320,7 @@ def editable_mask_ids(state: dict) -> list[str]:
 def apply_state_to_document(doc: dict, state: dict) -> dict:
     """Return a copy of doc with editable state restored, preserving immutable source/canvas metadata."""
     out = _clone(doc)
-    out["name"] = re.sub(r"\s+", " ", str(state.get("name", "Untitled") or "Untitled").strip())[:100] or "Untitled"
+    out["name"] = _safe_name(str(state.get("name") or "Untitled"), "Untitled")
     out["layers"] = _clone(state.get("layers") or [])
     out["selected_layer"] = state.get("selected_layer")
     out["transform"] = _clone(state.get("transform") or _normalize_transform({}))
@@ -422,37 +423,39 @@ class HistoryManager:
 
     def _validate_index(self, pid: str, index: Any) -> dict:
         if not isinstance(index, dict):
-            raise HistorySchemaError("History index is not an object")
+            raise HistoryValidationError("History index is not an object")
         sv = index.get("schema_version")
-        if not isinstance(sv, int) or sv < 1:
-            raise HistorySchemaError("History index has no valid schema version")
+        if not isinstance(sv, int) or isinstance(sv, bool):
+            raise HistoryValidationError("History index has no valid schema version")
         if sv > HISTORY_SCHEMA_VERSION:
             raise HistorySchemaError(f"History index schema version {sv} is newer than supported {HISTORY_SCHEMA_VERSION}")
+        if sv < 1:
+            raise HistoryValidationError("History index has no valid schema version")
         if index.get("project_id") != pid:
-            raise HistorySchemaError("History index project id does not match project")
+            raise HistoryValidationError("History index project id does not match project")
         revs = index.get("revisions")
         if not isinstance(revs, list):
-            raise HistorySchemaError("History index revisions are not a list")
+            raise HistoryValidationError("History index revisions are not a list")
         seen: set[str] = set()
         clean: list[dict] = []
         for rev in revs:
             if not isinstance(rev, dict):
-                raise HistorySchemaError("History revision entry is not an object")
+                raise HistoryValidationError("History revision entry is not an object")
             rid = rev.get("revision_id")
             if not isinstance(rid, str) or not REVISION_ID_RE.match(rid) or rid in seen:
-                raise HistorySchemaError("History revision id is invalid or duplicate")
+                raise HistoryValidationError("History revision id is invalid or duplicate")
             seq = rev.get("sequence")
-            if not isinstance(seq, int) or seq < 1:
-                raise HistorySchemaError("History revision sequence is invalid")
+            if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+                raise HistoryValidationError("History revision sequence is invalid")
             seen.add(rid)
             clean.append(rev)
         clean.sort(key=lambda r: r["sequence"])
         head = index.get("head_revision_id")
         if clean:
             if not isinstance(head, str) or head not in seen:
-                raise HistorySchemaError("History head does not reference a known revision")
+                raise HistoryValidationError("History head does not reference a known revision")
         elif head not in (None, ""):
-            raise HistorySchemaError("Empty history has a head")
+            raise HistoryValidationError("Empty history has a head")
         index = _clone(index)
         index["revisions"] = clean
         index["revision_count"] = len(clean)
@@ -527,8 +530,37 @@ class HistoryManager:
             self._write_index(pid, rebuilt)
         return rebuilt
 
+    def _snapshot_reference_ids(self, pid: str) -> set[str]:
+        ids: set[str] = set()
+        for path in (self._snap_index_path(pid), self._snap_backup_path(pid)):
+            try:
+                obj = self._read_json_file(path)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and obj.get("project_id") == pid and isinstance(obj.get("snapshots"), list):
+                for rec in obj["snapshots"]:
+                    if isinstance(rec, dict):
+                        rid = rec.get("revision_id")
+                        if isinstance(rid, str) and REVISION_ID_RE.match(rid):
+                            ids.add(rid)
+        return ids
+
+    def _backup_index_reference_ids(self, pid: str) -> set[str]:
+        ids: set[str] = set()
+        try:
+            obj = self._read_json_file(self._backup_index_path(pid))
+        except Exception:
+            return ids
+        if isinstance(obj, dict) and obj.get("project_id") == pid and isinstance(obj.get("revisions"), list):
+            for rev in obj["revisions"]:
+                if isinstance(rev, dict):
+                    rid = rev.get("revision_id")
+                    if isinstance(rid, str) and REVISION_ID_RE.match(rid):
+                        ids.add(rid)
+        return ids
+
     def _rebuild_index_from_snapshots_locked(self, pid: str, doc: dict | None = None) -> dict:
-        entries: list[dict] = []
+        by_id: dict[str, dict] = {}
         rdir = self._revisions_dir(pid)
         if os.path.isdir(rdir):
             for name in sorted(os.listdir(rdir)):
@@ -537,18 +569,17 @@ class HistoryManager:
                 path = os.path.join(rdir, name)
                 try:
                     raw = open(path, "rb").read()
-                    envelope = json.loads(_gunzip_bytes(raw).decode("utf-8"))
-                    if envelope.get("schema_version") != SNAPSHOT_FORMAT_VERSION:
-                        raise HistorySchemaError("Unsupported snapshot format version")
-                    if envelope.get("project_id") != pid:
-                        raise HistorySchemaError("Snapshot project id mismatch")
+                    envelope, _checksum = self._validate_snapshot_bytes(raw, expected_project=pid)
                     rid = envelope.get("revision_id")
                     if not isinstance(rid, str) or not REVISION_ID_RE.match(rid):
-                        raise HistorySchemaError("Snapshot revision id invalid")
+                        raise HistoryValidationError("Snapshot revision id invalid")
+                    seq = envelope.get("sequence")
+                    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+                        raise HistoryValidationError("Snapshot sequence invalid")
                     meta = envelope.get("metadata") if isinstance(envelope.get("metadata"), dict) else {}
                     entry = {
                         "revision_id": rid,
-                        "sequence": int(envelope.get("sequence")),
+                        "sequence": seq,
                         "parent_revision_id": envelope.get("parent_revision_id"),
                         "created_at": envelope.get("created_at"),
                         "label": envelope.get("label", "Revision"),
@@ -564,11 +595,34 @@ class HistoryManager:
                         "snapshot_format_version": envelope.get("schema_version", SNAPSHOT_FORMAT_VERSION),
                         "finalized": bool(meta.get("finalized", True)),
                     }
-                    if entry["state_hash"] != canonical_state_hash(envelope.get("state")):
-                        raise HistorySchemaError("Snapshot state hash mismatch")
-                    entries.append(entry)
+                    if rid in by_id:
+                        self._add_issue(pid, f"Duplicate snapshot file for {rid} ignored")
+                    else:
+                        by_id[rid] = entry
+                except HistorySchemaError:
+                    raise
                 except Exception as exc:
                     self._add_issue(pid, f"Revision file {name} is unreadable ({exc}); isolated")
+        marker = (doc or {}).get("_history") if isinstance((doc or {}).get("_history"), dict) else {}
+        committed_head = marker.get("head_revision_id")
+        allowed: set[str] = set()
+        if committed_head in by_id:
+            cur = committed_head
+            while cur in by_id and cur not in allowed:
+                allowed.add(cur)
+                cur = by_id[cur].get("parent_revision_id")
+        # Pinned snapshots and valid backup-manifest revisions are committed even when a pruned hole
+        # disconnects them from the current head; unreferenced valid snapshots (for example a snapshot file
+        # written just before a crash and before its journal existed) must not be resurrected as history.
+        allowed |= {rid for rid in (self._snapshot_reference_ids(pid) | self._backup_index_reference_ids(pid)) if rid in by_id}
+        if allowed:
+            for rid in sorted(set(by_id) - allowed):
+                self._add_issue(pid, f"Uncommitted snapshot {rid} ignored during history index rebuild")
+            entries = [by_id[rid] for rid in allowed]
+        else:
+            # No trustworthy head/backup/pin reference is available; preserve all valid snapshots as a
+            # degraded best-effort rebuild rather than discarding recoverable data.
+            entries = list(by_id.values())
         entries.sort(key=lambda r: r["sequence"])
         # De-duplicate sequence numbers defensively; keep the first deterministic entry.
         seen_seq: set[int] = set()
@@ -579,10 +633,8 @@ class HistoryManager:
                 continue
             seen_seq.add(e["sequence"])
             clean.append(e)
-        marker = (doc or {}).get("_history") or {}
-        head = marker.get("head_revision_id")
-        known = {e["revision_id"] for e in clean}
-        if head not in known:
+        head = committed_head if committed_head in {e["revision_id"] for e in clean} else None
+        if not head:
             head = clean[-1]["revision_id"] if clean else None
         return {
             "schema_version": HISTORY_SCHEMA_VERSION,
@@ -594,34 +646,22 @@ class HistoryManager:
             "updated_at": now_iso(),
         }
 
-    def _load_snapshots_locked(self, pid: str) -> dict:
-        path = self._snap_index_path(pid)
-        default = {"schema_version": HISTORY_SCHEMA_VERSION, "project_id": pid, "snapshots": []}
-        raw_obj = None
-        if os.path.exists(path):
-            try:
-                raw_obj = self._read_json_file(path)
-            except Exception as exc:
-                self._add_issue(pid, f"Named snapshot index is corrupt ({exc}); attempting recovery")
-        if raw_obj is None and os.path.exists(self._snap_backup_path(pid)):
-            try:
-                raw_obj = self._read_json_file(self._snap_backup_path(pid))
-                self._add_issue(pid, "Named snapshot index restored from backup")
-            except Exception as exc:
-                self._add_issue(pid, f"Named snapshot backup is unusable ({exc})")
-        if raw_obj is None:
-            return default
-        if not isinstance(raw_obj, dict) or raw_obj.get("schema_version") != HISTORY_SCHEMA_VERSION:
-            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("schema_version"), int) and raw_obj["schema_version"] > HISTORY_SCHEMA_VERSION:
-                raise HistorySchemaError("Named snapshot index uses a newer schema version")
-            self._add_issue(pid, "Malformed named snapshot index ignored")
-            return default
-        if raw_obj.get("project_id") != pid or not isinstance(raw_obj.get("snapshots"), list):
-            self._add_issue(pid, "Malformed named snapshot index ignored")
-            return default
+    def _validate_snapshot_index(self, pid: str, obj: Any, *, allow_malformed_records: bool = False) -> tuple[dict, int]:
+        if not isinstance(obj, dict):
+            raise HistoryValidationError("Named snapshot index is not an object")
+        sv = obj.get("schema_version")
+        if not isinstance(sv, int) or isinstance(sv, bool):
+            raise HistoryValidationError("Named snapshot index has no valid schema version")
+        if sv > HISTORY_SCHEMA_VERSION:
+            raise HistorySchemaError("Named snapshot index uses a newer schema version")
+        if sv < 1:
+            raise HistoryValidationError("Named snapshot index has no valid schema version")
+        if obj.get("project_id") != pid or not isinstance(obj.get("snapshots"), list):
+            raise HistoryValidationError("Named snapshot index is malformed")
         clean: list[dict] = []
         seen_ids: set[str] = set()
-        for rec in raw_obj["snapshots"]:
+        malformed = 0
+        for rec in obj["snapshots"]:
             try:
                 if not isinstance(rec, dict):
                     raise ValueError("not an object")
@@ -643,17 +683,59 @@ class HistoryManager:
                     "snapshot_id": sid, "name": name.strip(), "created_at": created, "updated_at": updated,
                     "revision_id": rid,
                 })
-            except Exception:
-                self._add_issue(pid, "Malformed named snapshot record rejected")
-        return {"schema_version": HISTORY_SCHEMA_VERSION, "project_id": pid, "snapshots": clean}
+            except Exception as exc:
+                if allow_malformed_records:
+                    malformed += 1
+                    continue
+                raise HistoryValidationError(f"Malformed named snapshot record: {exc}") from exc
+        return {"schema_version": HISTORY_SCHEMA_VERSION, "project_id": pid, "snapshots": clean}, malformed
+
+    def _load_snapshots_locked(self, pid: str) -> dict:
+        path = self._snap_index_path(pid)
+        backup = self._snap_backup_path(pid)
+        default = {"schema_version": HISTORY_SCHEMA_VERSION, "project_id": pid, "snapshots": []}
+        primary_obj = None
+        primary_error: str | None = None
+        if os.path.exists(path):
+            try:
+                primary_obj = self._read_json_file(path)
+                # Top-level structural validation first. Malformed individual records are handled by
+                # salvaging valid records below rather than rolling back to an older backup.
+                clean, malformed = self._validate_snapshot_index(pid, primary_obj, allow_malformed_records=True)
+                if malformed:
+                    self._add_issue(pid, "Malformed named snapshot record rejected")
+                return clean
+            except HistorySchemaError:
+                raise
+            except Exception as exc:
+                primary_error = str(exc)
+                self._add_issue(pid, f"Named snapshot index is corrupt ({exc}); attempting backup")
+        if os.path.exists(backup):
+            try:
+                backup_obj = self._read_json_file(backup)
+                backup_clean, _ = self._validate_snapshot_index(pid, backup_obj, allow_malformed_records=False)
+                self._add_issue(pid, "Named snapshot index restored from backup")
+                # Repair the primary pointer file from the valid backup without touching the backup itself.
+                try:
+                    _atomic_write_json(path, backup_clean)
+                except Exception:
+                    pass
+                return backup_clean
+            except HistorySchemaError:
+                raise
+            except Exception as exc:
+                self._add_issue(pid, f"Named snapshot backup is unusable ({exc})")
+        if primary_error or os.path.exists(path):
+            self._add_issue(pid, "Malformed named snapshot index ignored")
+        return default
 
     def _write_snapshots(self, pid: str, data: dict) -> None:
         path = self._snap_index_path(pid)
         try:
             if os.path.exists(path):
                 old = self._read_json_file(path)
-                if isinstance(old, dict) and old.get("schema_version") == HISTORY_SCHEMA_VERSION:
-                    _atomic_write_bytes(self._snap_backup_path(pid), _canonical_bytes(old))
+                old_clean, _ = self._validate_snapshot_index(pid, old, allow_malformed_records=False)
+                _atomic_write_bytes(self._snap_backup_path(pid), _canonical_bytes(old_clean))
         except Exception:
             pass
         _atomic_write_json(path, data)
@@ -986,7 +1068,7 @@ class HistoryManager:
                 "revision_count": 0, "retention": self._default_retention(), "revisions": [], "updated_at": now_iso(),
             }
         entries = {r["revision_id"]: r for r in index["revisions"]}
-        if entries.get(rid, {}).get("state_hash") not in (None, journal.get("new_state_hash")):
+        if mode != "coalesce" and entries.get(rid, {}).get("state_hash") not in (None, journal.get("new_state_hash")):
             self._add_issue(pid, "Existing revision entry disagrees with pending transaction; preserved")
             return
         entries[rid] = new_entry
@@ -1237,8 +1319,18 @@ class HistoryManager:
             # Quota guard: if protected revisions + the new snapshot cannot fit, reject before mutating project.
             projected = self._projected_after_commit(pid, index, new_entry, pinned)
             if projected["over_budget"] and projected["protected_bytes"] > projected["budget_bytes"]:
-                # If this is an existing active group being updated, the protected set shares the same id; still
-                # over-budget means even removing all unpinned cannot satisfy the configured quota.
+                # No journal or index entry exists yet: remove the staged/new snapshot so rejected retries do not
+                # leave orphan files or consume disk outside reported history usage.
+                cleanup = [staged_path]
+                if mode == "commit":
+                    cleanup.append(final_path)
+                    cleanup.append(os.path.join(self._revisions_dir(pid), f".{rid}.{txn}.tmp"))
+                for p in cleanup:
+                    try:
+                        if p and os.path.exists(p):
+                            os.remove(p)
+                    except OSError:
+                        pass
                 raise HistoryQuotaError(
                     f"History storage budget exceeded by protected revisions and the current state "
                     f"({projected['protected_bytes']} > {projected['budget_bytes']} bytes); delete named snapshots or raise the budget")
