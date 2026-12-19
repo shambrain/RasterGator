@@ -179,6 +179,17 @@ function finalizeActiveEdit() {
   scheduleSync(0);
   return true;
 }
+async function prepareServerAction() {
+  if (!state) return false;
+  const startId = state.id;
+  await flushSync();
+  if (!state || state.id !== startId) return false;
+  if (pendingSync || els.saveState?.dataset.state === 'error') {
+    toast('Pending edits could not be saved. Resolve the save error before continuing.', 'error');
+    return false;
+  }
+  return true;
+}
 async function undo() {
   if (!state || !history.length) return;
   await flushSync();
@@ -1124,6 +1135,7 @@ function scheduleOverlay() { if (previewTimer) return; previewTimer = requestAni
 async function runAutoMask(kind, el, box = null) {
   if (!state) return; const sel = selectedLayer(); if (!sel) return;
   if (kind === 'object' && !box) return;
+  if (!(await prepareServerAction())) return;
   pushHistory();
   try {
     setBusy(el, true); setStatus(`Building ${kind} mask…`); setCalmMessage('Selecting carefully. Nothing is applied until the mask settles.');
@@ -1162,6 +1174,7 @@ async function applyPreset(presetId) {
   if (preset.id === 'original') await runSync();
 }
 async function applySky(skyId) {
+  if (!(await prepareServerAction())) return;
   pushHistory();
   try {
     setStatus('Building sky mask and blending sky…'); setLoading(true, 'Blending sky…');
@@ -1174,7 +1187,9 @@ async function applySky(skyId) {
   finally { setLoading(false); scheduleOverlay(); }
 }
 async function uploadSkyFile(file) {
-  if (!file) return; pushHistory();
+  if (!file) return;
+  if (!(await prepareServerAction())) return;
+  pushHistory();
   try {
     setLoading(true, 'Reading sky photo…'); const fd = new FormData(); fd.append('file', file); fd.append('strength', String(ui.skyStrength)); fd.append('feather', String(ui.skyFeather)); fd.append('flip', String(ui.skyFlip));
     const res = await api(`/api/projects/${pid()}/sky/upload`, { method: 'POST', body: fd });
@@ -1184,7 +1199,10 @@ async function uploadSkyFile(file) {
   } catch (e) { popHistory(); toast(`Sky upload failed: ${e.message}`, 'error'); } finally { setLoading(false); scheduleOverlay(); }
 }
 async function uploadReferenceFile(file) {
-  if (!file) return; const before = state ? snapshot() : null; if (state) pushHistory();
+  if (!file) return;
+  const before = state ? snapshot() : null;
+  if (!(await prepareServerAction())) return;
+  if (state) pushHistory();
   try {
     setLoading(true, 'Reading reference photo…');
     if (!state) { toast('Open a photo first, then add a reference.', 'info'); setLoading(false); return; }
@@ -1196,7 +1214,9 @@ async function uploadReferenceFile(file) {
   } catch (e) { if (state) popHistory(); toast(`Reference failed: ${e.message}`, 'error'); } finally { setLoading(false); }
 }
 async function uploadOverlayFile(file) {
-  if (!file || !state) return; pushHistory();
+  if (!file || !state) return;
+  if (!(await prepareServerAction())) return;
+  pushHistory();
   try {
     const fd = new FormData(); fd.append('file', file);
     const doc = await api(`/api/projects/${pid()}/overlay`, { method: 'POST', body: fd });
@@ -2439,6 +2459,7 @@ function onStageLeave() { if (ui.cursor) { ui.cursor = null; scheduleOverlay(); 
 
 async function submitBrush(strokes) {
   const sel = selectedLayer(); if (!sel) return;
+  if (!(await prepareServerAction())) return;
   pushHistory();
   try {
     setStatus('Painting mask…');
@@ -2449,6 +2470,7 @@ async function submitBrush(strokes) {
   } catch (e) { popHistory(); toast(`Brush failed: ${e.message}`, 'error'); }
 }
 async function submitRetouch(strokes) {
+  if (!(await prepareServerAction())) return;
   pushHistory();
   try {
     setStatus('Healing a safe copy…'); setCalmMessage('Healing on a copy. If it is not right, undo brings the photo straight back.');

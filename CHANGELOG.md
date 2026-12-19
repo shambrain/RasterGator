@@ -29,6 +29,7 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 - Version bumped to **1.3.0**; `project.json` now carries the internal `_history` commit marker; `StateUpdate` accepts optional history metadata while remaining backward-compatible with older API clients.
 - `ProjectStore.save()` uses a unique temporary filename, fsync where supported and atomic replace; application mutations are committed through `HistoryManager` rather than direct saves.
 - History and named snapshots persist independently of browser memory/reload; in-memory undo stack still resets on reload while the revision timeline and snapshots remain. Multi-tab overwrite protection via expected-head 409.
+- **Server-action ordering:** all server-backed UI actions (Auto Enhance, WB picker, auto/brush masks, retouch, sky builtin/upload, reference, overlay) flush/finalize pending autosaves and update the expected history head before mutating, preventing stale-head 409s after rapid undo/redo; failed pending saves block the action. Legacy/future history schema failures remain history-only diagnostics so the current project still opens/exports and the future index is never overwritten.
 - Documentation: added `docs/HISTORY_FORMAT.md` implementation sections; updated README, ARCHITECTURE, PROGRESS and AUTO_ENHANCE_SPEC.
 
 ### Measured performance (Windows host, Python 3.11 fallback, `scripts/benchmark_history.py`, 800x600 project with 5 layers, 3 masks, Auto Enhance metadata, 15 commits)
@@ -46,7 +47,7 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 
 ### Verification
 
-- Pure-Python fallback: **105 passed, 29 skipped**; native MSVC: **133 passed, 1 skipped**; Playwright: **8 passed** (desktop + mobile persistent-history scenario including backend restart and existing v1.2 flows). CI on Ubuntu + Windows is recorded on the v1.3 pull request.
+- Pure-Python fallback: **106 passed, 29 skipped**; native MSVC: **134 passed, 1 skipped**; Playwright: **8 passed** (desktop + mobile persistent-history scenario including backend restart and existing v1.2 flows). CI on Ubuntu + Windows is recorded on the v1.3 pull request.
 
 ## [1.2.0] — 2026-12-19
 
@@ -86,7 +87,7 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 - Undo/redo always syncs to the server after restoring a snapshot (fixes persistence of undo after direct-server actions such as Auto Enhance apply/remove); sync payload includes `auto_enhance` metadata.
 - Mobile top bar hides Focus and Prefs text buttons to keep room for Auto Enhance; Auto Enhance remains accessible in the toolbar, Adjust inline card and palette.
 
-### Performance (12-thread Windows host, MSVC 19.52, 1600×1057 demo)
+### Performance (12-thread Windows host, MSVC 19.52, 1600×1067 demo)
 
 | Path | Python + NumPy/OpenCV | C++17 native | Speed-up |
 |---|---:|---:|---:|
@@ -133,7 +134,7 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 - `LICENSE` reduced to pure MIT text so GitHub detects the license correctly; third-party notices moved to `THIRD_PARTY_NOTICES.md`.
 - Documentation now describes the native/fallback dispatch, solution format differences, and measured benchmarks.
 
-### Performance (measured on development host, 12 threads, MSVC 19.52, 1600×1057 demo)
+### Performance (measured on development host, 12 threads, MSVC 19.52, 1600×1067 demo)
 
 | Pipeline | Python + NumPy/OpenCV | C++17 native | Speed-up |
 |---|---:|---:|---:|

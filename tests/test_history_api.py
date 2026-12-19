@@ -474,6 +474,32 @@ def test_restore_refuses_missing_retouched_base_asset(client, app):
     assert client.get(f"/api/projects/{pid}").json()["_history"]["head_revision_id"] == head
 
 
+def test_future_history_schema_never_blocks_project_open_and_is_not_overwritten(client, app):
+    doc = _upload(client)
+    pid = doc["id"]
+    idx_path = app.state.history._index_path(pid)
+    original = open(idx_path, encoding="utf-8").read()
+    future = original.replace('"schema_version":1', '"schema_version":99', 1)
+    assert future != original
+    open(idx_path, "w", encoding="utf-8").write(future)
+    # Project document/export remain readable; GET project does not overwrite the future index.
+    loaded = client.get(f"/api/projects/{pid}")
+    assert loaded.status_code == 200 and loaded.json()["id"] == pid
+    assert client.get(f"/api/projects/{pid}/render?max_dim=320").status_code == 200
+    assert client.get(f"/api/projects/{pid}/export?format=png").status_code == 200
+    hist = client.get(f"/api/projects/{pid}/history")
+    assert hist.status_code == 409
+    assert hist.json()["detail"]["code"] == "unsupported_history_schema"
+    assert open(idx_path, encoding="utf-8").read() == future
+    # A mutation is refused rather than silently writing through an unsupported history format.
+    cur = loaded.json()
+    cur["layers"][0]["adjustments"]["exposure"] = 0.2
+    r = _put(client, cur, operation="adjustment", label="Should not write")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "unsupported_history_schema"
+    assert open(idx_path, encoding="utf-8").read() == future
+    assert client.get(f"/api/projects/{pid}").json()["layers"][0]["adjustments"]["exposure"] == 0
+
+
 def test_interrupted_index_write_recovers_on_new_app_instance(tmp_path, monkeypatch):
     data_dir = str(tmp_path / "recover-data")
     app = create_app(data_dir)

@@ -303,10 +303,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         doc = store.get(pid)
         try:
             doc, _index = history.ensure_initialized(pid, doc)
-        except HistorySchemaError:
-            raise
         except Exception:
-            # A degraded history must never make the project itself unopenable.
+            # Missing/corrupt or future-schema history must stay a history-only diagnostic; the current
+            # project document remains openable and exportable and is never overwritten from here.
             pass
         return doc
 

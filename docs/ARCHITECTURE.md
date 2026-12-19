@@ -144,12 +144,12 @@ Masks are 8-bit grayscale PNGs at the project's native canvas resolution (white 
 
 ```json
 {
-  "id": "1425e37da5f64105",
+  "id": "1425e37da5f64106",
   "name": "Demo Valley",
   "original_name": "demo_valley.jpg",
   "created_at": "2026-12-18T10:00:00Z",
   "updated_at": "2026-12-18T10:05:00Z",
-  "canvas": { "width": 1600, "height": 1057 },
+  "canvas": { "width": 1600, "height": 1067 },
   "base_asset": "asset:source.png",
   "original_asset": "asset:source.png",
   "retouched": false,
@@ -294,7 +294,7 @@ Kernel details (`native/src/rastergator_native.cpp`, C++17, only pybind11 + Pyth
 - **Parity:** non-grain adjustments stay around 0.2–0.3 mean / ≤3 max levels vs Python; every blend mode tested within 0.8 mean / ≤5 max. Grain differs by noise sequence (C++ mt19937 vs NumPy PCG) and is tested for low-pass parity and mean brightness. `tests/test_native.py` exercises 27 parity/dispatch cases.
 - **Status:** `/api/meta.native` reports `{available, enabled, name, version, compiler, threads, kernels, error}`; the SPA renders it as a status-bar badge ("C++17 · 12 threads" or "Python core") and in the Help popover.
 
-Benchmark on the development host (12 threads, MSVC 19.52, 1600×1057 demo; reproduce with `scripts/benchmark_native.py`):
+Benchmark on the development host (12 threads, MSVC 19.52, 1600×1067 demo; reproduce with `scripts/benchmark_native.py`):
 
 | Kernel / pipeline | Python | C++17 native | Speed-up |
 |---|---:|---:|---:|
@@ -460,7 +460,7 @@ Known limitations:
 
 ## 8. Testing and CI
 
-- `python -m pytest -q` runs the backend suite in forced/automatic mode. Without the native extension it is **105 passed, 29 skipped** (~48 s): existing core tests plus Auto Enhance pure/API/quality/scopes tests; the 27 native parity/dispatch tests and the native Auto Enhance parity test skip automatically. With the C++ extension built the same command is **133 passed, 1 skipped** (~46 s). Auto Enhance quality tests run all 28 CC0 fixtures in both modes and enforce the measured thresholds in [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).
+- `python -m pytest -q` runs the backend suite in forced/automatic mode. Without the native extension it is **106 passed, 29 skipped** (~48 s): existing core tests plus Auto Enhance pure/API/quality/scopes tests; the 27 native parity/dispatch tests and the native Auto Enhance parity test skip automatically. With the C++ extension built the same command is **134 passed, 1 skipped** (~46 s). Auto Enhance quality tests run all 28 CC0 fixtures in both modes and enforce the measured thresholds in [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).
 - **With the C++ extension built** the same command runs **66 tests**: all core tests now exercise the native dispatch path through `apply_adjustments`/`blend_layer`, and `tests/test_native.py` adds parity comparisons for 14 adjustment scenarios (exposure, white balance, tone, vibrance, dehaze ±, clarity, sharpen, fade/vignette, noise reduction, four presets), all 9 blend modes × mask × opacity, grain statistics, shape resizing and tiny-image handling, plus the identity shortcut.
 - `RG_E2E=1 python -m pytest tests/e2e -q` runs eight Playwright tests against a real uvicorn subprocess: desktop editing/export/reload, layer-stack drag-reorder, mobile layout, the full Auto Enhance flow, import failure with clean project + Retry toast, Scopes desktop/mobile, and the persistent-history desktop/mobile scenario (import → Auto Enhance → grouped exposure/contrast autosaves → sky mask → named snapshot → sky layer/opacity → reload → restore snapshot → verify state/layers/masks → undo/redo → create/rename/delete snapshot → restart backend → verify remaining timeline/snapshot restore). Tests are skipped automatically unless `RG_E2E=1`; they use Google Chrome (`channel="chrome"`) or a Playwright-installed Chromium.
 - `scripts/make_assets.py`, `scripts/make_skies.py`, `scripts/make_quality_fixtures.py` and `scripts/evaluate_quality_corpus.py` generate the demo/sky plates and the 28-image photo-quality corpus (22 procedural + 6 CC0 Wikimedia real photos, attribution in manifest/benchmark doc); no personal photos are committed. `tests/test_auto_enhance_quality.py` + `tests/test_scopes.py` cover the new engine/corpus/scopes contracts; `tests/test_history.py` + `tests/test_history_api.py` cover storage/transactions/recovery/retention/migration/snapshots and the history API/socket/restart contracts. `scripts/benchmark_history.py` reports measured revision capture, compression, listing, snapshot, restore, recovery, memory and disk growth. `scripts/benchmark_native.py` reports the C++ vs Python timings shown above.
