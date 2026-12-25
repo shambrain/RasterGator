@@ -69,9 +69,12 @@ def test_meta_describes_real_engine(client):
     assert len(meta["presets"]) == 8 and len(meta["tones"]) == 6
     assert {"normal", "multiply", "screen", "overlay", "soft_light", "luminosity", "color"} <= set(meta["blend_modes"])
     themes = meta["themes"]
-    assert len(themes) == 6
+    assert len(themes) == 10
     assert themes[0]["id"] == "rastergator" and themes[0]["mode"] == "light"
-    assert {t["id"] for t in themes} == {"rastergator", "blue-hour", "paper-calm", "forest-mist", "slate-studio", "midnight-contrast"}
+    assert {t["id"] for t in themes} == {
+        "rastergator", "blue-hour", "paper-calm", "forest-mist", "slate-studio", "midnight-contrast",
+        "crimson-studio", "old-master", "graphite-blue", "lagoon-calm",
+    }
     for t in themes:
         assert len(t["swatch"]) >= 5 and len(t["note"]) > 20 and t["mode"] in ("light", "dark")
     skies = meta["skies"]

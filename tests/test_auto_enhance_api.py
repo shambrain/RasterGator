@@ -81,7 +81,7 @@ def test_meta_exposes_auto_enhance_contract(client):
     assert ae["engine_version"] == AE.ENGINE_VERSION and ae["layer_id"] == "auto_enhance"
     assert ae["intents"] == ["natural", "balanced", "vivid"]
     assert ae["defaults"]["amount"] == 100.0 and ae["defaults"]["preserve_mood"] is True and ae["defaults"]["preserve_texture"] is True
-    assert meta["version"] == "1.3.0"
+    assert meta["version"] == "1.4.0"
 
 
 # --------------------------------------------------------------------------- analyze

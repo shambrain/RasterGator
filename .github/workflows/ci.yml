@@ -44,4 +44,4 @@ jobs:
           RASTERGATOR_NATIVE: "1"
       - name: Boot check (app imports and serves meta with native status)
         run: |
-          python -c "import os, tempfile; os.environ['RASTERGATOR_DATA']=tempfile.mkdtemp(); from fastapi.testclient import TestClient; from rastergator.app import create_app; c=TestClient(create_app(os.environ['RASTERGATOR_DATA'])); m=c.get('/api/meta').json(); n=m['native']; print(m['app'], m['version'], len(m['themes']), 'themes', '| native:', n['available'], n['compiler'], n['threads']); assert len(m['themes']) == 6 and n['available']"
+          python -c "import os, tempfile; os.environ['RASTERGATOR_DATA']=tempfile.mkdtemp(); from fastapi.testclient import TestClient; from rastergator.app import create_app; c=TestClient(create_app(os.environ['RASTERGATOR_DATA'])); m=c.get('/api/meta').json(); n=m['native']; print(m['app'], m['version'], len(m['themes']), 'themes', '| native:', n['available'], n['compiler'], n['threads']); assert len(m['themes']) == 10 and m['version'] == '1.4.0' and n['available']"

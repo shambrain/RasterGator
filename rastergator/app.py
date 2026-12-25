@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import uuid
 from collections import OrderedDict
 from typing import Optional
 
@@ -17,6 +18,8 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from . import APP_NAME, __version__
+from . import export_service as export_svc
+from . import studio_service as studio
 from .engine import adjust as adj_engine
 from .engine import auto_enhance as ae_engine
 from .engine import masks as mask_engine
@@ -28,13 +31,19 @@ from .enhance_service import (AnalysisCache, analyze_original, apply_plan_to_doc
 from .history import (HistoryConflictError, HistoryError, HistoryManager, HistoryNotFoundError, HistoryQuotaError,
                       HistorySchemaError, HistoryUnavailableError, HistoryValidationError, MissingDependencyError,
                       normalize_operation)
+from .jobs import JobManager
+from .model_registry import (ModelError, ModelInstallError, ModelManager, ModelNotFoundError, ModelUnavailableError)
+from .model_runtime import ModelInferenceError, ModelRuntimeUnavailable, OnnxRuntime, runtime_info
 from .native_engine import native_status
-from .models import (AutoEnhancePlan, AutoMaskRequest, AutoRequest, BrushRequest, DemoCreate, EnhanceAnalyzeRequest,
+from .models import (AutoEnhancePlan, AutoMaskRequest, AutoRequest, BackgroundRemoveRequest, BatchExportRequest,
+                     BrushRequest, DemoCreate, DenoiseRequest, DepthBlurRequest, EnhanceAnalyzeRequest,
                      EnhanceAnalyzeResponse, EnhanceApplyRequest, EnhanceApplyResponse, EnhanceRemoveResponse,
-                     EnhanceWbPickRequest, EnhanceWbPickResponse, HistoryDetailResponse, HistoryListResponse,
-                     HistoryRestoreRequest, HistoryRestoreResponse, RetouchRequest, ScopesResponse, SkyRequest,
+                     EnhanceWbPickRequest, EnhanceWbPickResponse, ExportOptionsRequest, FaceRestoreRequest,
+                     HealCloneRequest, HistoryDetailResponse, HistoryListResponse, HistoryRestoreRequest,
+                     HistoryRestoreResponse, ObjectRemoveRequest, RetouchRequest, ScopesResponse, SkyRequest,
                      SnapshotCreateRequest, SnapshotCreateResponse, SnapshotDeleteResponse, SnapshotListResponse,
-                     SnapshotRenameRequest, SnapshotRenameResponse, SnapshotRestoreRequest, StateUpdate, new_id)
+                     SnapshotRenameRequest, SnapshotRenameResponse, SnapshotRestoreRequest, StateUpdate,
+                     StudioAutoEnhanceRequest, UpscaleRequest, new_id)
 from .store import DEMO_PATH, MAX_UPLOAD_BYTES, PKG_DIR, STATIC_DIR, ProjectStore
 
 REPO_ROOT = os.path.dirname(PKG_DIR)
@@ -52,6 +61,14 @@ THEMES = [
      "swatch": ["#15181C", "#23272E", "#D7DCE2", "#8FA3B8", "#4F8CFF"]},
     {"id": "midnight-contrast", "name": "Midnight Contrast", "mode": "dark", "note": "High-contrast black and cyan for glare, fatigue and deadline crunch.",
      "swatch": ["#000000", "#0A0F14", "#7DF9FF", "#FFFFFF", "#FFD166"]},
+    {"id": "crimson-studio", "name": "Crimson Studio", "mode": "dark", "note": "Graphite studio surfaces with confident crimson actions and warm off-white text.",
+     "swatch": ["#101216", "#1B1E25", "#EF3B45", "#F5E9DD", "#FF8D7A"]},
+    {"id": "old-master", "name": "Old Master", "mode": "light", "note": "Warm ivory and aged paper with umber, charcoal and muted ochre accents.",
+     "swatch": ["#F2E8D7", "#FFF8EC", "#6D4B2C", "#3A3028", "#A77A42"]},
+    {"id": "graphite-blue", "name": "Graphite Blue", "mode": "dark", "note": "Professional neutral charcoal panels with restrained blue actions and cool separators.",
+     "swatch": ["#111419", "#1C2129", "#4D8DFF", "#E8EDF4", "#96A4B8"]},
+    {"id": "lagoon-calm", "name": "Lagoon Calm", "mode": "light", "note": "Pale aqua surfaces, soft teal actions and muted sage accents for calm daylight work.",
+     "swatch": ["#EAF8F7", "#FFFFFF", "#0E7C86", "#15545A", "#6F9F8D"]},
 ]
 
 
@@ -88,6 +105,8 @@ def _read_upload(up: UploadFile) -> bytes:
 def _encode(bgr: np.ndarray, fmt: str, quality: int = 92) -> tuple[bytes, str]:
     fmt = (fmt or "jpeg").lower()
     if fmt in ("jpg", "jpeg"):
+        if bgr.ndim == 3 and bgr.shape[2] == 4:
+            bgr = pipeline.flatten_rgba(bgr, {"mode": "solid", "color": "#ffffff"}, "")
         ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(np.clip(quality, 30, 100)), cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
         return buf.tobytes(), "image/jpeg"
     if fmt == "webp":
@@ -119,7 +138,7 @@ def _find_layer(doc: dict, layer_id: str | None) -> dict:
 
 
 def _state_hash(doc: dict, extra: str = "") -> str:
-    core = {k: doc.get(k) for k in ("base_asset", "layers", "transform", "canvas")}
+    core = {k: doc.get(k) for k in ("base_asset", "layers", "transform", "canvas", "alpha", "background", "depth")}
     raw = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "|" + extra
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
@@ -160,15 +179,35 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     cache = RenderCache()
     analysis_cache = AnalysisCache()
     history = HistoryManager(store)
+    models = ModelManager(store.data_dir)
+    runtime = OnnxRuntime(models, cache_limit=int(os.environ.get("RASTERGATOR_AI_SESSION_CACHE", "2") or 2))
+    jobs = JobManager(max_workers=int(os.environ.get("RASTERGATOR_JOB_WORKERS", "2") or 2))
+    exports_dir = os.path.join(store.data_dir, "exports")
+    os.makedirs(exports_dir, exist_ok=True)
     app.state.store = store
     app.state.cache = cache
     app.state.analysis_cache = analysis_cache
     app.state.history = history
+    app.state.models = models
+    app.state.runtime = runtime
+    app.state.jobs = jobs
+    app.state.exports_dir = exports_dir
     # Startup recovery is best-effort: a degraded history must never prevent the current project from opening.
     try:
         history.recover_all()
     except Exception as exc:  # pragma: no cover - defensive startup guard
         app.state.history_startup_error = str(exc)
+
+    @app.on_event("shutdown")
+    def _shutdown_services() -> None:
+        try:
+            runtime.unload(None)
+        except Exception:
+            pass
+        try:
+            jobs.shutdown()
+        except Exception:
+            pass
 
     if os.path.isdir(os.path.join(STATIC_DIR, "assets")):
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -217,6 +256,30 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     @app.exception_handler(HistoryError)
     async def _history_error(request: Request, exc: HistoryError):
         return JSONResponse(status_code=500, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(ModelNotFoundError)
+    async def _model_not_found(request: Request, exc: ModelNotFoundError):
+        return JSONResponse(status_code=404, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(ModelUnavailableError)
+    async def _model_unavailable(request: Request, exc: ModelUnavailableError):
+        return JSONResponse(status_code=409, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(ModelInstallError)
+    async def _model_install_error(request: Request, exc: ModelInstallError):
+        return JSONResponse(status_code=400, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(ModelRuntimeUnavailable)
+    async def _model_runtime_unavailable(request: Request, exc: ModelRuntimeUnavailable):
+        return JSONResponse(status_code=503, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(ModelInferenceError)
+    async def _model_inference_error(request: Request, exc: ModelInferenceError):
+        return JSONResponse(status_code=500, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+    @app.exception_handler(ModelError)
+    async def _model_error(request: Request, exc: ModelError):
+        return JSONResponse(status_code=409, content={"detail": {"code": exc.code, "message": str(exc)}})
 
     def _expected_head(request: Request | None, body_value: str | None = None) -> str | None:
         if body_value:
@@ -268,10 +331,16 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 "engine_version": ae_engine.ENGINE_VERSION, "layer_id": ae_engine.AUTO_LAYER_ID,
                 "intents": list(ae_engine.INTENTS), "defaults": dict(ae_engine.DEFAULT_PREFERENCES),
             },
+            "studio": {"version": studio.STUDIO_VERSION, "engine_version": studio.STUDIO_VERSION,
+                       "profiles": studio.PROFILES,
+                       "methods": {"background": ["auto", "classic", "birefnet"], "inpaint": ["auto", "telea", "migan"]}},
+            "export_presets": export_svc.EXPORT_PRESETS,
+            "model_runtime": runtime_info(),
             "shortcuts": [
                 {"keys": "Ctrl+K", "action": "Command palette"},
                 {"keys": "Ctrl+Z / Ctrl+Shift+Z", "action": "Undo / Redo"},
                 {"keys": "Ctrl+S", "action": "Save project"}, {"keys": "Ctrl+E", "action": "Export image"},
+                {"keys": "G", "action": "AI Studio / restoration & pixel tools"},
                 {"keys": "\\", "action": "Hold to see original"}, {"keys": "F", "action": "Calm Focus mode"},
                 {"keys": "B / R", "action": "Mask brush / Retouch tool"},
                 {"keys": "V", "action": "Select & pan tool"},
@@ -375,25 +444,71 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     def render_project(pid: str, max_dim: int = Query(default=1400, ge=200, le=4096),
                        format: str = Query(default="jpeg"), quality: int = Query(default=92, ge=40, le=100)):
         doc = store.get(pid)
-        extra = f"preview:{max_dim}:{format}:{quality}"
+        fmt = (format or "jpeg").lower()
+        extra = f"preview:{max_dim}:{fmt}:{quality}"
         key = pid + ":" + _state_hash(doc, extra)
         cached = cache.get(key)
         if cached is None:
-            im = pipeline.render_document(doc, store.assets_dir(pid), store.masks_dir(pid), max_dim=max_dim)
-            cached, _ = _encode(im, format, quality)
+            assets_dir, masks_dir = store.assets_dir(pid), store.masks_dir(pid)
+            if doc.get("alpha"):
+                im = pipeline.render_document_rgba(doc, assets_dir, masks_dir, max_dim=max_dim)
+                bg = doc.get("background") if isinstance(doc.get("background"), dict) else {"mode": "transparent"}
+                mode = str(bg.get("mode") or "transparent").lower()
+                supports_alpha = fmt in ("png", "webp")
+                if not (supports_alpha and mode == "transparent"):
+                    im = pipeline.flatten_rgba(im, bg if mode != "transparent" else {"mode": "solid", "color": "#ffffff"}, assets_dir)
+            else:
+                im = pipeline.render_document(doc, assets_dir, masks_dir, max_dim=max_dim)
+            cached, _ = _encode(im, fmt, quality)
             cache.put(key, cached)
-        mt = "image/png" if format == "png" else ("image/webp" if format == "webp" else "image/jpeg")
+        mt = "image/png" if fmt in ("png",) else ("image/webp" if fmt == "webp" else "image/jpeg")
         return Response(content=cached, media_type=mt, headers={"Cache-Control": "no-store", "X-RasterGator-State": _state_hash(doc)})
 
     @app.get("/api/projects/{pid}/export")
-    def export_project(pid: str, format: str = Query(default="jpeg"), quality: int = Query(default=95, ge=40, le=100)):
+    def export_project(pid: str, format: Optional[str] = Query(default=None), quality: Optional[int] = Query(default=None, ge=40, le=100),
+                       preset: Optional[str] = Query(default=None), width: Optional[int] = Query(default=None),
+                       height: Optional[int] = Query(default=None), percent: Optional[float] = Query(default=None),
+                       resample: Optional[str] = Query(default=None), sharpen: Optional[bool] = Query(default=None),
+                       preserve_exif: Optional[bool] = Query(default=None), preserve_iptc: Optional[bool] = Query(default=None),
+                       preserve_xmp: Optional[bool] = Query(default=None), preserve_icc: Optional[bool] = Query(default=None),
+                       preserve_alpha: Optional[bool] = Query(default=None),
+                       background_color: Optional[str] = Query(default=None), dpi: Optional[int] = Query(default=None)):
         doc = store.get(pid)
-        im = pipeline.render_document(doc, store.assets_dir(pid), store.masks_dir(pid), max_dim=None)
-        data, mt = _encode(im, format, quality)
-        ext = {"jpeg": "jpg", "png": "png", "webp": "webp"}.get(format, "jpg")
-        base = re.sub(r"[^A-Za-z0-9_\-]+", "_", doc.get("name", "RasterGator"))[:60].strip("_") or "RasterGator"
+        raw = {k: v for k, v in {
+            "format": format, "quality": quality, "preset": preset, "width": width, "height": height,
+            "percent": percent, "resample": resample, "sharpen": sharpen, "preserve_exif": preserve_exif,
+            "preserve_iptc": preserve_iptc, "preserve_xmp": preserve_xmp, "preserve_icc": preserve_icc,
+            "preserve_alpha": preserve_alpha, "background_color": background_color, "dpi": dpi,
+        }.items() if v is not None}
+        opts = export_svc.resolve_options(raw, defaults={"format": "jpeg", "quality": 95})
+        data, mt, info = export_svc.render_export(store, doc, opts)
+        ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(mt, "jpg")
+        fname = export_svc.safe_export_filename(doc, ext)
         return Response(content=data, media_type=mt, headers={
-            "Content-Disposition": f'attachment; filename="{base}_rastergator.{ext}"', "Cache-Control": "no-store"})
+            "Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store",
+            "X-RasterGator-Export": json.dumps(info, separators=(",", ":")),
+        })
+
+    @app.get("/api/projects/{pid}/export/estimate")
+    def export_estimate(pid: str, format: Optional[str] = Query(default=None), quality: Optional[int] = Query(default=None, ge=40, le=100),
+                        preset: Optional[str] = Query(default=None), width: Optional[int] = Query(default=None),
+                        height: Optional[int] = Query(default=None), percent: Optional[float] = Query(default=None),
+                        resample: Optional[str] = Query(default=None), sharpen: Optional[bool] = Query(default=None),
+                        preserve_exif: Optional[bool] = Query(default=None), preserve_iptc: Optional[bool] = Query(default=None),
+                        preserve_xmp: Optional[bool] = Query(default=None), preserve_icc: Optional[bool] = Query(default=None),
+                        preserve_alpha: Optional[bool] = Query(default=None),
+                        background_color: Optional[str] = Query(default=None), dpi: Optional[int] = Query(default=None)):
+        doc = store.get(pid)
+        raw = {k: v for k, v in {
+            "format": format, "quality": quality, "preset": preset, "width": width, "height": height,
+            "percent": percent, "resample": resample, "sharpen": sharpen, "preserve_exif": preserve_exif,
+            "preserve_iptc": preserve_iptc, "preserve_xmp": preserve_xmp, "preserve_icc": preserve_icc,
+            "preserve_alpha": preserve_alpha, "background_color": background_color, "dpi": dpi,
+        }.items() if v is not None}
+        opts = export_svc.resolve_options(raw, defaults={"format": "jpeg", "quality": 95})
+        data, mt, info = export_svc.render_export(store, doc, opts)
+        info = {**info, "estimated_bytes": len(data), "media_type": mt}
+        return {"estimate": info}
 
     @app.get("/api/projects/{pid}/assets/{name}")
     def get_asset(pid: str, name: str):
@@ -577,6 +692,233 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     @app.delete("/api/projects/{pid}/snapshots/{snapshot_id}", response_model=SnapshotDeleteResponse)
     def delete_project_snapshot(pid: str, snapshot_id: str):
         return history.delete_snapshot(pid, snapshot_id)
+
+    # ------------------------------------------------------------------ v1.5 model registry / runtime / AI Studio / batch export
+    def _studio_commit(pid: str, doc: dict, request: Request, operation: str, label: str, extra: dict | None = None) -> dict:
+        res = history.commit_state(pid, doc, operation=operation, label=label,
+                                   expected_head_revision_id=_expected_head(request))
+        cache.clear()
+        return {**(extra or {}), "project": res["project"], "changed": res["changed"],
+                "revision_id": res["head_revision_id"], "issues": res["issues"]}
+
+    @app.get("/api/models")
+    def list_models():
+        return {"models": models.list_models(), "runtime": runtime_info(), "manifest": models.manifest_public(),
+                "storage_usage_bytes": models.storage_usage_bytes(), "providers": runtime_info().get("providers", []),
+                "note": "Models are optional. Nothing is downloaded or loaded unless you explicitly install and use it."}
+
+    @app.get("/api/models/{model_id}")
+    def get_model(model_id: str):
+        return {"model": models.get_model(model_id), "runtime": runtime_info()}
+
+    @app.post("/api/models/{model_id}/install")
+    def install_model(model_id: str):
+        entry = models.get_model(model_id)
+        if entry.get("status") == "installed":
+            return {"job_id": None, "already_installed": True, "model": entry}
+        if not entry.get("installable"):
+            raise ModelInstallError(entry.get("notices") or "Model artifact is not cleared for download")
+        def work(job):
+            def progress(info):
+                job.set_progress(info.get("stage"), info.get("fraction"), info.get("message", ""))
+            return models.install(model_id, progress_cb=progress, cancel_event=job.cancel_event)
+        job = jobs.submit("model_install", work, metadata={"model_id": model_id})
+        return {"job_id": job["job_id"], "job": job, "model": entry}
+
+    @app.post("/api/models/{model_id}/verify")
+    def verify_model(model_id: str):
+        return models.verify(model_id)
+
+    @app.post("/api/models/{model_id}/disable")
+    def disable_model(model_id: str):
+        return {"model": models.set_disabled(model_id, True)}
+    @app.post("/api/models/{model_id}/enable")
+    def enable_model(model_id: str):
+        return {"model": models.set_disabled(model_id, False)}
+
+    @app.delete("/api/models/{model_id}")
+    def remove_model(model_id: str):
+        return models.remove(model_id)
+
+    @app.post("/api/models/unload")
+    def unload_models():
+        return runtime.unload(None)
+
+    @app.get("/api/jobs")
+    def list_jobs():
+        return {"jobs": jobs.list()}
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str):
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "Job not found")
+        return job
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        job = jobs.cancel(job_id)
+        if not job:
+            raise HTTPException(404, "Job not found")
+        return job
+
+    # ---- Auto Enhance v2 modular profiles
+    @app.post("/api/projects/{pid}/studio/auto-enhance/analyze")
+    def studio_auto_analyze(pid: str, body: StudioAutoEnhanceRequest):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        prefs = body.preferences.model_dump() if body.preferences else None
+        return studio.plan_profile(store, pid, doc, profile=body.profile, preferences=prefs,
+                                   analysis_cache=analysis_cache, operations=body.operations)
+
+    @app.post("/api/projects/{pid}/studio/auto-enhance/preview")
+    def studio_auto_preview(pid: str, body: StudioAutoEnhanceRequest):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        prefs = body.preferences.model_dump() if body.preferences else None
+        data, info = studio.preview_profile(store, pid, doc, profile=body.profile, preferences=prefs,
+                                            analysis_cache=analysis_cache, operations=body.operations)
+        return Response(content=data, media_type="image/png", headers={"Cache-Control": "no-store",
+                        "X-RasterGator-Profile": body.profile})
+
+    @app.post("/api/projects/{pid}/studio/auto-enhance/apply")
+    def studio_auto_apply(pid: str, body: StudioAutoEnhanceRequest, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        prefs = body.preferences.model_dump() if body.preferences else None
+        work, meta = studio.apply_profile(store, pid, doc, profile=body.profile, preferences=prefs,
+                                          analysis_cache=analysis_cache, operations=body.operations,
+                                          models=models, runtime=runtime)
+        if not meta.get("changed"):
+            return {"project": doc, "changed": False, "result": meta}
+        return _studio_commit(pid, work, request, meta["operation"], f"{meta['profile_name']} applied", meta)
+
+    # ---- Background removal / alpha / replacement
+    @app.post("/api/projects/{pid}/studio/background")
+    def studio_background(pid: str, body: BackgroundRemoveRequest, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        bg = body.background.model_dump() if body.background else None
+        work, meta = studio.remove_background(store, pid, doc, models=models, runtime=runtime, method=body.method,
+                                               strokes=body.strokes, mask_id=body.mask_id, feather=body.feather,
+                                               background=bg)
+        return _studio_commit(pid, work, request, "background_remove", "Background removed", meta)
+
+    @app.post("/api/projects/{pid}/studio/background-asset")
+    def studio_background_asset(pid: str, file: UploadFile = File(...)):
+        history.recover_if_needed(pid)
+        store.get(pid)
+        data = _read_upload(file)
+        ext = "png" if (file.filename or "").lower().endswith(".png") else ("webp" if (file.filename or "").lower().endswith(".webp") else "jpg")
+        ref = store.add_asset_bytes(pid, data, prefix="bg", ext=ext, max_side=3000) if ext != "png" else store.add_asset_bytes(pid, data, prefix="bg", ext="png")
+        return {"asset": ref, "url": f"/api/projects/{pid}/assets/{ref.split(':', 1)[1]}"}
+
+    # ---- Object / text / watermark cleanup and Heal/Clone
+    @app.post("/api/projects/{pid}/studio/object-remove")
+    def studio_object_remove(pid: str, body: ObjectRemoveRequest, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        work, meta = studio.remove_object(store, pid, doc, models=models, runtime=runtime, method=body.method,
+                                           mask_id=body.mask_id, boxes=body.boxes, strokes=body.strokes,
+                                           feather=body.feather)
+        return _studio_commit(pid, work, request, "object_remove", "Object removed", meta)
+
+    @app.post("/api/projects/{pid}/studio/detect-text")
+    def studio_detect_text(pid: str, body: dict | None = None):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        return studio.detect_text_candidates(store, pid, doc)
+
+    @app.post("/api/projects/{pid}/studio/heal-clone")
+    def studio_heal_clone(pid: str, body: HealCloneRequest, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        work, meta = studio.heal_clone(store, pid, doc, strokes=body.strokes, radius=body.radius,
+                                       feather=body.feather, mode=body.mode, source=body.source)
+        return _studio_commit(pid, work, request, "retouch", "Clone stamped" if body.mode == "clone" else "Healed area", meta)
+
+    # ---- Denoise / upscale / face detail / depth
+    @app.post("/api/projects/{pid}/studio/denoise")
+    def studio_denoise(pid: str, body: DenoiseRequest, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        work, meta, preview = studio.denoise(store, pid, doc, strength=body.strength, mode=body.mode,
+                                             preserve_texture=body.preserve_texture, preview=body.preview)
+        if body.preview:
+            return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
+        return _studio_commit(pid, work, request, "denoise", "AI Denoise applied", meta)
+
+    @app.post("/api/projects/{pid}/studio/upscale")
+    def studio_upscale(pid: str, body: UpscaleRequest, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        if body.preview:
+            base = studio._base_bgr(store, pid, doc)
+            h, w = base.shape[:2]
+            if body.width or body.height:
+                tw = int(body.width) if body.width else max(8, int(round(w * (int(body.height) / h))))
+                th = int(body.height) if body.height else max(8, int(round(h * (int(body.width) / w))))
+            else:
+                tw, th = max(8, int(round(w * body.scale))), max(8, int(round(h * body.scale)))
+            out = studio._upscale_bgr(base, tw, th, sharpen=body.sharpen)
+            return Response(content=studio._encode_png_array(out), media_type="image/png", headers={"Cache-Control": "no-store"})
+        work, meta = studio.upscale(store, pid, doc, scale=body.scale, width=body.width, height=body.height,
+                                    method=body.method, sharpen=body.sharpen)
+        sz = meta.get("output_size", [0, 0])
+        return _studio_commit(pid, work, request, "upscale", f"Upscaled to {sz[0]}×{sz[1]}", meta)
+
+    @app.post("/api/projects/{pid}/studio/face-restore")
+    def studio_face_restore(pid: str, body: FaceRestoreRequest, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        work, meta, preview = studio.face_restore(store, pid, doc, strength=body.strength, preview=body.preview)
+        if body.preview:
+            return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
+        return _studio_commit(pid, work, request, "face_restore", "Face detail applied", meta)
+
+    @app.post("/api/projects/{pid}/studio/depth")
+    def studio_depth(pid: str, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        work, meta = studio.depth_mask(store, pid, doc)
+        return _studio_commit(pid, work, request, "depth_mask", "Depth mask generated", meta)
+
+    @app.post("/api/projects/{pid}/studio/depth-blur")
+    def studio_depth_blur(pid: str, body: DepthBlurRequest, request: Request):
+        history.recover_if_needed(pid)
+        doc = store.get(pid)
+        work, meta = studio.depth_blur(store, pid, doc, focus=body.focus, strength=body.strength, falloff=body.falloff)
+        return _studio_commit(pid, work, request, "depth_blur", "Depth blur applied", meta)
+
+    # ---- Batch export queue
+    @app.post("/api/export/batch", status_code=202)
+    def batch_export(body: BatchExportRequest):
+        items = []
+        for item in body.items:
+            frozen_doc = store.get(item.project_id)
+            raw_opts = item.options.model_dump(exclude_unset=True)
+            # A selected preset is authoritative unless the caller explicitly overrides individual keys.
+            items.append({"project_id": item.project_id, "output_name": item.output_name,
+                          "_doc": frozen_doc, **raw_opts})
+        batch_id = uuid.uuid4().hex[:12]
+        out_dir = os.path.join(exports_dir, f"batch_{batch_id}")
+        os.makedirs(out_dir, exist_ok=True)
+        def work(job):
+            result = export_svc.run_batch_export(job, store, items, out_dir)
+            return {**result, "batch_id": batch_id, "files_dir": f"batch_{batch_id}"}
+        job = jobs.submit("batch_export", work, metadata={"batch_id": batch_id, "count": len(items)})
+        return {"job_id": job["job_id"], "batch_id": batch_id, "job": job}
+
+    @app.get("/api/exports/{batch_id}/{filename}")
+    def download_export_file(batch_id: str, filename: str):
+        if not re.fullmatch(r"[a-f0-9]{12}", batch_id or "") or os.path.basename(filename) != filename:
+            raise HTTPException(404, "Export file not found")
+        p = os.path.join(exports_dir, f"batch_{batch_id}", filename)
+        if not os.path.isfile(p):
+            raise HTTPException(404, "Export file not found")
+        ext = os.path.splitext(filename)[1].lower()
+        media = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp'}.get(ext, 'application/octet-stream')
+        return FileResponse(p, media_type=media, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     # ------------------------------------------------------------------ photographic scopes (v1.2, issue #10)
     @app.get("/api/projects/{pid}/scopes", response_model=ScopesResponse)

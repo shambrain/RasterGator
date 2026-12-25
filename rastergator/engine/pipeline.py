@@ -256,6 +256,111 @@ def render_document(doc: dict, assets_dir: str, masks_dir: str, max_dim: int | N
     return C
 
 
+def _parse_colour_bgr(value, fallback=(255, 255, 255)) -> tuple[int, int, int]:
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        try:
+            return int(value[2]), int(value[1]), int(value[0])
+        except Exception:
+            return fallback
+    txt = str(value or "").strip().lstrip("#")
+    if len(txt) == 3:
+        txt = "".join(c * 2 for c in txt)
+    if len(txt) >= 6:
+        try:
+            r, g, b = int(txt[0:2], 16), int(txt[2:4], 16), int(txt[4:6], 16)
+            return b, g, r
+        except Exception:
+            pass
+    return fallback
+
+
+def render_document_alpha(doc: dict, masks_dir: str, out_hw: tuple[int, int], max_dim: int | None = None) -> np.ndarray | None:
+    """Return a foreground alpha mask aligned with ``render_document`` output dimensions."""
+    alpha_spec = doc.get("alpha")
+    if not alpha_spec:
+        return None
+    mask_id = alpha_spec.get("mask") if isinstance(alpha_spec, dict) else alpha_spec
+    if not mask_id:
+        return None
+    p = os.path.join(masks_dir, os.path.basename(str(mask_id)) + ".png")
+    if not os.path.exists(p):
+        return None
+    m = load_image_any(p)
+    if m.ndim == 3:
+        m = cv2.cvtColor(m, cv2.COLOR_BGR2GRAY)
+    W0, H0 = int(doc.get("canvas", {}).get("width", m.shape[1])), int(doc.get("canvas", {}).get("height", m.shape[0]))
+    scale = 1.0
+    if max_dim:
+        scale = min(1.0, float(max_dim) / float(max(W0, H0)))
+    W = max(8, int(round(W0 * scale)))
+    H = max(8, int(round(H0 * scale)))
+    if m.shape[:2] != (H, W):
+        m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
+    m = apply_transform(m, doc.get("transform"))
+    if m.shape[:2] != tuple(out_hw):
+        m = cv2.resize(m, (int(out_hw[1]), int(out_hw[0])), interpolation=cv2.INTER_LINEAR)
+    return np.ascontiguousarray(m.astype(np.uint8))
+
+
+def render_document_rgba(doc: dict, assets_dir: str, masks_dir: str, max_dim: int | None = None) -> np.ndarray:
+    """Render the document as BGRA when the project has a foreground alpha matte."""
+    bgr = render_document(doc, assets_dir, masks_dir, max_dim=max_dim)
+    alpha = render_document_alpha(doc, masks_dir, bgr.shape[:2], max_dim=max_dim)
+    if alpha is None:
+        alpha = np.full(bgr.shape[:2], 255, np.uint8)
+    return np.dstack([bgr, alpha])
+
+
+def flatten_rgba(bgra: np.ndarray, background: dict | None, assets_dir: str) -> np.ndarray:
+    """Composite a BGRA render over a solid/gradient/image background; returns BGR uint8."""
+    bgra = np.asarray(bgra)
+    if bgra.ndim != 3 or bgra.shape[2] != 4:
+        return bgra[:, :, :3].copy() if bgra.ndim == 3 and bgra.shape[2] >= 3 else bgra
+    bg_spec = background if isinstance(background, dict) else {}
+    mode = str(bg_spec.get("mode") or "transparent").lower()
+    H, W = bgra.shape[:2]
+    if mode == "solid":
+        col = _parse_colour_bgr(bg_spec.get("color"), (255, 255, 255))
+        bg = np.empty((H, W, 3), np.uint8); bg[:] = col
+    elif mode == "gradient":
+        top = np.array(_parse_colour_bgr(bg_spec.get("top"), (245, 248, 255)), np.float32)
+        bottom = np.array(_parse_colour_bgr(bg_spec.get("bottom"), (205, 218, 240)), np.float32)
+        t = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None, None]
+        bg = np.clip(top[None, None, :] * (1 - t) + bottom[None, None, :] * t + 0.5, 0, 255).astype(np.uint8)
+        bg = np.broadcast_to(bg, (H, W, 3)).copy()
+    elif mode == "image":
+        p = resolve_asset_path(bg_spec.get("asset"), assets_dir)
+        if p and os.path.exists(p):
+            src = _bgr8(load_image_any(p))
+            sh, sw = src.shape[:2]
+            try:
+                bg_scale = max(0.1, min(5.0, float(bg_spec.get("scale", 1.0))))
+                off_x = max(-2.0, min(2.0, float(bg_spec.get("offset_x", 0.0))))
+                off_y = max(-2.0, min(2.0, float(bg_spec.get("offset_y", 0.0))))
+            except Exception:
+                bg_scale, off_x, off_y = 1.0, 0.0, 0.0
+            cover = max(W / max(1, sw), H / max(1, sh)) * bg_scale
+            nw, nh = max(1, int(round(sw * cover))), max(1, int(round(sh * cover)))
+            rs = cv2.resize(src, (nw, nh), interpolation=cv2.INTER_AREA if cover < 1 else cv2.INTER_LINEAR)
+            canvas = np.empty((H, W, 3), np.uint8)
+            canvas[:] = _parse_colour_bgr(bg_spec.get("canvas_color"), (245, 248, 255))
+            x0 = int(round((W - nw) / 2.0 + off_x * W))
+            y0 = int(round((H - nh) / 2.0 + off_y * H))
+            dx0, dy0 = max(0, x0), max(0, y0)
+            dx1, dy1 = min(W, x0 + nw), min(H, y0 + nh)
+            if dx1 > dx0 and dy1 > dy0:
+                canvas[dy0:dy1, dx0:dx1] = rs[dy0 - y0:dy1 - y0, dx0 - x0:dx1 - x0]
+            bg = canvas
+        else:
+            bg = np.full((H, W, 3), 255, np.uint8)
+    else:
+        # JPEG or explicit flatten fallback: white matte so transparent output is never faked with a checkerboard.
+        bg = np.full((H, W, 3), 255, np.uint8)
+    a = (bgra[:, :, 3:4].astype(np.float32) / 255.0)
+    out = bgra[:, :, :3].astype(np.float32) * a + bg.astype(np.float32) * (1.0 - a)
+    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+
 def histogram_data(bgr: np.ndarray, bins: int = 64) -> dict:
     small = cv2.resize(bgr, (480, 480), interpolation=cv2.INTER_AREA) if max(bgr.shape[:2]) > 960 else bgr
     rgb = small[:, :, ::-1]

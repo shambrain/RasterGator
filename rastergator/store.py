@@ -1,11 +1,13 @@
 """Local-first project storage: JSON projects, original assets, masks, thumbnails."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
 import re
 import shutil
+import struct
 import uuid
 from datetime import datetime, timezone
 
@@ -32,6 +34,101 @@ def _safe_name(name: str, fallback: str = "Untitled") -> str:
     name = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", " ", (name or "").strip())
     name = re.sub(r"\s+", " ", name).strip()
     return (name[:100] or fallback)
+
+
+def _normalize_exif_orientation(payload: bytes) -> bytes:
+    """Set EXIF Orientation to 1 in a raw APP1 payload because pixels are stored upright.
+
+    Source pixels are decoded with ``ImageOps.exif_transpose``; re-embedding the original
+    orientation tag on export would make viewers rotate the finished image a second time.
+    """
+    if not isinstance(payload, (bytes, bytearray)) or len(payload) < 16:
+        return bytes(payload)
+    out = bytearray(payload)
+    tiff = 6 if out[:6] == b"Exif\x00\x00" else 0
+    if len(out) < tiff + 8:
+        return bytes(out)
+    order = out[tiff:tiff + 2]
+    if order == b"II":
+        u16 = lambda o: int.from_bytes(out[o:o + 2], "little")
+        u32 = lambda o: int.from_bytes(out[o:o + 4], "little")
+    elif order == b"MM":
+        u16 = lambda o: int.from_bytes(out[o:o + 2], "big")
+        u32 = lambda o: int.from_bytes(out[o:o + 4], "big")
+    else:
+        return bytes(out)
+    try:
+        if u16(tiff + 2) != 42:
+            return bytes(out)
+        ifd = tiff + u32(tiff + 4)
+        if ifd + 2 > len(out):
+            return bytes(out)
+        count = u16(ifd)
+        for idx in range(min(count, 512)):
+            entry = ifd + 2 + idx * 12
+            if entry + 12 > len(out):
+                break
+            if u16(entry) == 0x0112:
+                out[entry + 8:entry + 10] = (1).to_bytes(2, "little" if order == b"II" else "big")
+                break
+    except Exception:
+        return bytes(payload)
+    return bytes(out)
+
+
+def _extract_source_metadata(data: bytes) -> dict:
+    """Extract JPEG APP metadata segments that can be independently re-embedded on export."""
+    segments = []
+    if len(data) >= 4 and data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 4 <= len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < len(data) and data[i] == 0xFF:
+                i += 1
+            if i >= len(data):
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if marker == 0xDA:
+                break
+            if i + 2 > len(data):
+                break
+            length = (data[i] << 8) | data[i + 1]
+            if length < 2 or i + length > len(data):
+                break
+            payload = data[i + 2:i + length]
+            i += length
+            kind = None
+            if marker == 0xE1 and payload.startswith(b"Exif\x00\x00"):
+                kind = "exif"
+            elif marker == 0xE1 and payload.startswith(b"http://ns.adobe.com/xap/1.0/\x00"):
+                kind = "xmp"
+            elif marker == 0xED and payload.startswith(b"Photoshop 3.0\x00"):
+                kind = "iptc"
+            elif marker == 0xE2 and payload.startswith(b"ICC_PROFILE\x00"):
+                kind = "icc"
+            if kind:
+                if kind == "exif":
+                    payload = _normalize_exif_orientation(payload)
+                segments.append({"kind": kind, "marker": marker, "data": base64.b64encode(payload).decode("ascii")})
+    if segments:
+        return {"format": "jpeg", "segments": segments}
+    try:
+        img = Image.open(io.BytesIO(data))
+        exif = img.getexif()
+        if exif:
+            if 0x0112 in exif:
+                exif[0x0112] = 1
+            raw = exif.tobytes()
+            if raw:
+                return {"format": (img.format or "").lower(), "exif_bytes": base64.b64encode(raw).decode("ascii")}
+    except Exception:
+        pass
+    return {}
 
 
 def _decode_rgb(data: bytes, max_bytes: int = MAX_UPLOAD_BYTES) -> Image.Image:
@@ -151,7 +248,33 @@ class ProjectStore:
     def create_from_bytes(self, data: bytes, filename: str, name: str | None = None) -> dict:
         img = _decode_rgb(data)
         nm = _safe_name(name or os.path.splitext(os.path.basename(filename or "Photo"))[0], "Photo")
-        return self._create_from_pil(img, nm, os.path.basename(filename or "upload"))
+        doc = self._create_from_pil(img, nm, os.path.basename(filename or "upload"))
+        self.save_source_metadata(doc["id"], data)
+        return doc
+
+    def metadata_path(self, pid: str) -> str:
+        return os.path.join(self.project_dir(pid), "source_metadata.json")
+
+    def save_source_metadata(self, pid: str, data: bytes) -> None:
+        """Preserve source JPEG metadata segments (EXIF/XMP/IPTC/ICC) for optional export re-embedding."""
+        try:
+            meta = _extract_source_metadata(data)
+            if meta:
+                p = self.metadata_path(pid)
+                tmp = p + f".{uuid.uuid4().hex}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, ensure_ascii=False, separators=(",", ":"))
+                os.replace(tmp, p)
+        except Exception:
+            pass
+
+    def load_source_metadata(self, pid: str) -> dict:
+        try:
+            with open(self.metadata_path(pid), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
     def create_demo(self, name: str = "RasterGator Demo Valley") -> dict:
         with open(DEMO_PATH, "rb") as f:
