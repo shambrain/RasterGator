@@ -7,7 +7,18 @@
 [![Tests](https://img.shields.io/badge/tests-141%20native%20%C2%B7%20113%20fallback%20%C2%B7%208%20E2E-2ea043)](#testing)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**Calm, capable photo editing — local, private and non-destructive.**
+**Calm, capable photo editing - local, private and non-destructive.**
+
+<p>
+  <a href="https://github.com/shambrain">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="rastergator/static/img/deveg-logo-light.png">
+      <img src="rastergator/static/img/deveg-logo.png" alt="Deveg" width="150">
+    </picture>
+  </a>
+  <br>
+  <sub>Designed &amp; developed by <strong>Deveg</strong> · <a href="https://github.com/shambrain">@shambrain</a></sub>
+</p>
 
 > **Project dashboard:** [docs/PROGRESS.md](docs/PROGRESS.md) — feature status, verified metrics, limitations, roadmap and open issues.
 >
@@ -343,7 +354,7 @@ Built with Python, FastAPI, OpenCV, NumPy, Pillow and Pydantic. Native kernels u
   <img src="rastergator/static/img/deveg-logo.png" alt="Deveg" width="190">
 </picture>
 
-RasterGator is designed and developed by **Deveg**.
+RasterGator is designed and developed by **Deveg** ([@shambrain](https://github.com/shambrain)).
 
 ## License
 
