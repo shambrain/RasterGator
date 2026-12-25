@@ -221,3 +221,61 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 - Update the “At a glance” version/commit/test counts, section 4 evidence and section 6 status whenever a release, CI result or backlog change lands.
 - Record user-visible changes in [CHANGELOG.md](../CHANGELOG.md); record design reasons in [ARCHITECTURE.md](ARCHITECTURE.md) / [RESEARCH.md](RESEARCH.md).
 - GitHub Issues + milestones are the live task board; this page is the snapshot and narrative.
+
+
+---
+
+## 10. Proposed v1.4 — AI restoration, pixel tools and workspace evolution
+
+**Status: researched and scoped; not implemented.** This roadmap is documented in [AI_RESTORATION_RESEARCH.md](AI_RESTORATION_RESEARCH.md). It is deliberately separate from v1.3: PR #12 remains the persistent-history release and must be reviewed/merged independently.
+
+| Workstream | Proposed scope | Priority | Current state |
+|---|---|---:|---|
+| Auto Enhance v2 | Preserve calibrated Natural correction; add modular diagnosis/plan/preview and optional, separate neural-restoration stages | P0 | Research/design only |
+| Model manager/runtime | Versioned model registry, per-weight SHA-256 and licence metadata, opt-in downloads, ONNX/TFLite/NCNN adapters, bounded jobs, cancellation, progress and CPU fallback | P0 | Research/design only |
+| Background cutout/transparency | Better person/subject matte, editable hair/edge refinement, alpha-preserving PNG/WebP export and optional background replacement | P0 | Research/design only |
+| Object removal | Click/box/brush selection, editable mask, previewed inpainting, exact outside-mask preservation and non-destructive history | P0 | Research/design only |
+| Photo upscale/denoise | Real-ESRGAN family and FFDNet candidates, tiled inference and measurable CPU/GPU resource handling | P0 | Research/design only |
+| Text/logo/watermark cleanup | OCR candidate polygons + explicit user confirmation + mask-based inpainting | P1 | Research/design only |
+| Face restoration/depth effects | Opt-in face restore and depth/people masks with visible strength and provenance | P1 | Research/design only |
+| Onboarding and templates | First-launch task chooser and task-specific starting workflows; skippable and configurable | P1 | Research/design only |
+| Workspace simplification | Contextual inspector, independently collapsible panels, fewer duplicate cards, stable primary actions | P1 | Research/design only |
+| Four themes | Crimson Studio, Old Master, Graphite Blue and Lagoon Calm; preserve the existing six themes | P1 | Research/design only |
+| Export expansion | Export presets, resize/resampling/metadata/alpha options and batch queue; later formats only after pipeline support | P1 | Research/design only |
+
+### Current v1.3 release gate
+
+- PR #12: open, mergeable, not merged; head **0e91f2230451c33e2bbbe8fd50772ad7ccae0cd5**.
+- CI run 50503024956: reported green on Ubuntu and Windows.
+- Reported final-head verification: 113 passed / 29 skipped (Python fallback), 141 passed / 1 skipped (native MSVC), 8 Playwright E2E flows, 28 CC0 fixture hashes verified.
+- Codex code review: final-head review reported no findings. Codex security review did not start; no security report exists.
+- Do not mark v1.4 features as shipped until they have runtime implementation, API/UI wiring, regression coverage, full-resolution output validation and persistence/history tests.
+
+### Model and licensing decisions to preserve
+
+- Rembrandt application code is GPL-3.0-or-later. Do not copy or adapt its application code into RasterGator's MIT codebase.
+- Rembrandt's own third-party notice separately lists MediaPipe model assets (Apache-2.0), FFDNet (MIT), MI-GAN ONNX (MIT), and a compact Real-ESRGAN asset (BSD-3-Clause). Verify the exact upstream asset, version, hash and redistribution terms before bundling.
+- Real-ESRGAN source code declares BSD-3-Clause, but its released model-weight licensing requires a separate artifact-level review.
+- Do not bundle BRIA RMBG-2.0/3.0 or CodeFormer non-commercial weights in a commercial model pack without permission. DFDNet's repository does not currently provide a clear licence for redistribution.
+- Current bundled YOLOv8n ONNX remains listed as AGPL-3.0 in THIRD_PARTY_NOTICES.md; any future commercial distribution must resolve that dependency explicitly.
+- Remini's public materials describe user-visible enhancement, not its private Web model architecture or weights. Do not claim Remini model parity without a measurable independent benchmark.
+
+### Implementation constraints
+
+- Keep Python/FastAPI as orchestration, OpenCV/NumPy/Pillow as deterministic image-processing foundation, C++17 for profiled hot kernels, and model runtimes behind adapters.
+- No Java runtime solely for marketing; preserve a versioned local API/CLI contract.
+- No silent model downloads, no mandatory large neural dependency, and no background model inference on project open.
+- Every AI result must be previewable, cancellable, reversible, layer/mask-backed and written into v1.3 persistent history.
+- Test CPU fallback and actual provider selection. Include AMD GPU validation and report memory/latency rather than assuming acceleration.
+- Keep RAW, 16-bit/float, ICC/wide-gamut and HDR as a separately gated format-pipeline project.
+
+**Reference:** [AI restoration and pixel-tools research](AI_RESTORATION_RESEARCH.md).
+
+
+### Research documentation change record
+
+- Research branch: research/v1.4-ai-restoration-roadmap.
+- Documentation PR: [#13](https://github.com/shambrain/RasterGator/pull/13), open and stacked on the v1.3 history branch while PR #12 remains open.
+- Research document commit: acdc117c85677f0bcba9c6bc094db07012a4751d.
+- Progress addendum commit: cce916a136371de3de2b3879917b81ab66c71af4.
+- PR #13 CI run 50508359478 was in progress at the last status check; do not claim it is green until the run concludes.
