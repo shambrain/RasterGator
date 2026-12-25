@@ -36,6 +36,8 @@
         <button class="btn quiet" id="btn-before" type="button" title="Hold to see the original photo (\\)" aria-label="Hold to see original"></button>
         <button class="btn quiet" id="btn-compare" type="button" title="Before / after split (/)" aria-label="Before and after split" aria-pressed="false"></button>
         <button class="btn quiet" id="btn-focus" type="button" title="Calm Focus mode (F)" aria-label="Calm Focus mode" aria-pressed="false"></button>
+        <button class="icon-btn only-wide" id="btn-toggle-left" type="button" title="Show/hide tools panel" aria-label="Toggle tools panel" aria-pressed="true"></button>
+        <button class="icon-btn only-wide" id="btn-toggle-right" type="button" title="Show/hide inspector" aria-label="Toggle inspector panel" aria-pressed="true"></button>
         <button class="btn quiet" id="btn-theme" type="button" title="Choose an appearance theme" aria-label="Appearance themes" aria-haspopup="true"></button>
         <button class="btn quiet" id="btn-prefs" type="button" title="Preferences" aria-label="Preferences" aria-haspopup="true"></button>
         <button class="icon-btn" id="btn-help" type="button" title="Shortcuts &amp; about" aria-label="Shortcuts and about" aria-haspopup="true"></button>
@@ -56,6 +58,7 @@
         <button class="rail-btn" data-tab="presets" type="button" title="Looks (P)"><span class="rail-ic"></span><span class="rail-lb">Looks</span></button>
         <button class="rail-btn" data-tab="sky" type="button" title="Sky (K)"><span class="rail-ic"></span><span class="rail-lb">Sky</span></button>
         <button class="rail-btn" data-tab="reference" type="button" title="Tone reference (T)"><span class="rail-ic"></span><span class="rail-lb">Tone ref</span></button>
+        <button class="rail-btn" data-tab="studio" type="button" title="AI Studio (G)"><span class="rail-ic"></span><span class="rail-lb">Studio</span></button>
       </nav>
 
       <aside class="panel left-panel" id="left-panel" aria-label="Tool panel"></aside>
@@ -87,6 +90,7 @@
                 <button class="btn primary lg" id="empty-open" type="button">Open a photo</button>
                 <button class="btn soft lg" id="empty-demo" type="button">Try the demo valley</button>
               </div>
+              <div id="welcome-chooser" class="welcome-chooser hidden" aria-label="Choose a starting workflow"></div>
               <p class="drop-hint">or drop an image here &nbsp;·&nbsp; JPEG, PNG, WebP, TIFF, BMP &nbsp;·&nbsp; up to 80 MP</p>
               <div id="empty-recents" class="empty-recents"></div>
             </div>
@@ -155,6 +159,8 @@
           <div class="keyrow"><kbd>0</kbd><span>Fit photo to screen</span></div>
         </section>
       </aside>
+      <div class="panel-resizer left-resizer" id="left-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize tools panel" title="Drag to resize tools panel (arrow keys also resize)"></div>
+      <div class="panel-resizer right-resizer" id="right-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize inspector panel" title="Drag to resize inspector (arrow keys also resize)"></div>
     </main>
 
     <footer class="statusbar" role="status">
@@ -181,6 +187,7 @@
     <input type="file" id="file-sky" accept="image/*" hidden>
     <input type="file" id="file-ref" accept="image/*" hidden>
     <input type="file" id="file-overlay" accept="image/png,image/webp,image/*" hidden>
+    <input type="file" id="studio-bg-file" accept="image/*" hidden>
   </div>
   <noscript><p style="padding:24px;font-family:system-ui">RasterGator needs JavaScript. Start the app locally and enable JavaScript in your browser.</p></noscript>
   <script type="module" src="/static/js/app.js"></script>

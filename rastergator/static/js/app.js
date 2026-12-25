@@ -55,6 +55,13 @@ const ui = {
   historyLoading: false, historyBusy: false, historyData: null, historySnapshots: null, historyError: '',
   historySelected: null, historyDetail: null, historyOffset: 0, historyHasMore: false,
   historyModalOpen: false, modalKind: null, modalReturnFocus: null,
+  studioProfile: 'natural_correction', studioBusy: false, studioPlan: null, studioPreviewUrl: null,
+  studioBackgroundMode: 'transparent', studioBackgroundColor: '#ffffff', studioBackgroundTop: '#f5f8ff',
+  studioBackgroundBottom: '#cddaf0', studioBackgroundAsset: null, studioBgMethod: 'auto', studioInpaintMethod: 'auto', studioDepthResult: null,
+  studioTextCandidates: null, healCloneMode: 'legacy', healCloneSource: { x: 0.75, y: 0.75 },
+  modelsData: null, modelsBusy: false, modelInstallJob: null, modelPollTimer: null,
+  exportPreset: 'original', exportEstimate: null, exportEstimateSeq: 0, exportQueue: [], exportBatchJob: null, exportBatchToken: null,
+  leftCollapsed: false, rightCollapsed: false, welcomeVisible: false, pendingFlow: null,
 };
 const AE_IMPORT_PREF_KEY = 'rg-auto-enhance-new';
 const autoEnhanceOnImport = () => localStorage.getItem(AE_IMPORT_PREF_KEY) !== '0';
@@ -113,7 +120,8 @@ function setCalmMessage(msg) { if (els.calmMessage) els.calmMessage.textContent 
 /* ------------------------------------------------------------------ snapshot / history */
 function snapshot() {
   return clone({ name: state.name, layers: state.layers, selected_layer: state.selected_layer, transform: state.transform,
-    base_asset: state.base_asset, auto_enhance: state.auto_enhance ?? null });
+    base_asset: state.base_asset, auto_enhance: state.auto_enhance ?? null, canvas: state.canvas || null,
+    alpha: state.alpha ?? null, background: state.background ?? null, depth: state.depth ?? null });
 }
 function pushHistory() {
   if (!state) return;
@@ -129,6 +137,10 @@ function applySnapshot(snap) {
   state.selected_layer = snap.selected_layer;
   state.transform = clone(snap.transform);
   state.base_asset = snap.base_asset;
+  if (snap.canvas) state.canvas = clone(snap.canvas);
+  if (snap.alpha) state.alpha = clone(snap.alpha); else delete state.alpha;
+  if (snap.background) state.background = clone(snap.background); else delete state.background;
+  if (snap.depth) state.depth = clone(snap.depth); else delete state.depth;
   if (snap.auto_enhance) state.auto_enhance = clone(snap.auto_enhance); else delete state.auto_enhance;
   ui.activeSlider = null; ui.activeProp = null;
   invalidateViewCaches(true);
@@ -146,7 +158,9 @@ function canonicalOperationLabel(op) {
     overlay_add: 'Overlay added', retouch: 'Retouch applied', crop: 'Crop changed', rotate: 'Rotated',
     flip: 'Flipped', white_balance_pick: 'White balance picked', undo: 'Undid change', redo: 'Redid change',
     revision_restore: 'Revision restored', snapshot_restore: 'Snapshot restored', recovery: 'Recovered state',
-    other: 'Project edited',
+    other: 'Project edited', background_remove: 'Background removed', object_remove: 'Object removed',
+    denoise: 'AI Denoise', upscale: 'Upscaled', face_restore: 'Face detail', depth_mask: 'Depth mask',
+    depth_blur: 'Depth blur', studio_restore: 'Studio restore', heal_clone: 'Heal / Clone',
   };
   return labels[op] || 'Project updated';
 }
@@ -288,8 +302,11 @@ async function createFromFile(file) {
     const fd = new FormData(); fd.append('file', file);
     const doc = await api('/api/projects', { method: 'POST', body: fd });
     history = []; redoStack = [];
+    const pendingFlow = ui.pendingFlow ? { ...ui.pendingFlow } : null;
     await finishNewProject(doc);
-    if (autoEnhanceOnImport() && state?.id === doc.id) await runImportAutoEnhance(doc.id);
+    const skipAuto = !!(pendingFlow && (pendingFlow.template === 'blank_precision' || pendingFlow.task === 'precision'));
+    if (!skipAuto && autoEnhanceOnImport() && state?.id === doc.id) await runImportAutoEnhance(doc.id);
+    if (pendingFlow && state?.id === doc.id) await applyPendingFlow(doc);
     refreshRecents(true);
   } catch (e) { toast(e.message, 'error'); setStatus('Import failed'); }
   finally { setLoading(false); }
@@ -429,8 +446,9 @@ async function loadPreview(showSpinner = false) {
   const seq = ++ui.previewSeq;
   if (showSpinner) setLoading(true, 'Rendering preview…');
   const t0 = performance.now();
+  const wantAlpha = !!(state.alpha && (state.background?.mode || 'transparent') === 'transparent');
   try {
-    const res = await fetch(`/api/projects/${pid()}/render?max_dim=1400&t=${Date.now()}`, { cache: 'no-store' });
+    const res = await fetch(`/api/projects/${pid()}/render?max_dim=1400${wantAlpha ? '&format=png' : ''}&t=${Date.now()}`, { cache: 'no-store' });
     if (!res.ok) throw new Error(`${res.status}`);
     const blob = await res.blob();
     if (seq !== ui.previewSeq) return;
@@ -604,11 +622,12 @@ function wireStaticIcons() {
   set('btn-focus', 'leaf', 'Focus'); set('btn-theme', 'palette', 'Themes'); set('btn-prefs', 'sliders', 'Prefs'); set('btn-help', 'help'); set('btn-export', 'download', 'Export');
   set('btn-drawer', 'sliders', 'Tools'); set('btn-drawer-close', 'x');
   set('btn-focus-right', 'leaf'); set('btn-motion', 'leaf');
+  set('btn-toggle-left', 'layers'); set('btn-toggle-right', 'sliders');
   const palBtn = document.getElementById('btn-palette');
   if (palBtn) palBtn.innerHTML = `${icon('search', 15)}<kbd class="cmd-kbd">Ctrl K</kbd>`;
   if (els.paletteIcon) els.paletteIcon.innerHTML = icon('search', 18);
   $('#zoom-out').innerHTML = icon('zoomOut', 15); $('#zoom-in').innerHTML = icon('zoomIn', 15); $('#zoom-fit').innerHTML = icon('fit', 15);
-  const railIcons = { adjust: 'sliders', layers: 'layers', masks: 'mask', presets: 'sparkle', sky: 'cloud', reference: 'droplet' };
+  const railIcons = { adjust: 'sliders', layers: 'layers', masks: 'mask', presets: 'sparkle', sky: 'cloud', reference: 'droplet', studio: 'wand' };
   $$('.rail-btn').forEach((b) => { const ic = $('.rail-ic', b); if (ic) ic.innerHTML = icon(railIcons[b.dataset.tab], 21); });
   if (els.emptyDropIc) els.emptyDropIc.innerHTML = icon('upload', 28);
 }
@@ -860,6 +879,571 @@ function renderReferencePanel() {
   return html;
 }
 
+
+/* ------------------------------------------------------------------ v1.4 AI Studio panel & actions */
+function studioSectionOpen(id) {
+  if (!ui.studioSections) ui.studioSections = { auto: true, background: true };
+  return !!ui.studioSections[id];
+}
+function expandStudioSection(id) {
+  if (!ui.studioSections) ui.studioSections = { auto: true, background: true };
+  ui.studioSections[id] = true;
+}
+
+function renderStudioPanel() {
+  const profiles = META?.studio?.profiles || {};
+  const profile = profiles[ui.studioProfile] || Object.values(profiles)[0] || { id: 'natural_correction', name: 'Natural Correction', description: '' };
+  const profileOpts = Object.values(profiles).map(p => `<option value="${esc(p.id)}" ${p.id === profile.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+  const plan = ui.studioPlan && ui.studioPlan.profile === profile.id ? ui.studioPlan : null;
+  const ops = plan ? (plan.operations || []).map(op => `<label class="studio-op ${op.available ? '' : 'disabled'}"><input type="checkbox" data-studio-op value="${esc(op.id)}" ${op.enabled ? 'checked' : ''} ${op.available ? '' : 'disabled'}><span><b>${esc(op.label)}</b><small>${esc(op.reason || '')}</small></span></label>`).join('') : '';
+  const diag = plan?.diagnosis ? `<div class="studio-diag"><span>Noise <b>${(plan.diagnosis.noise_confidence * 100).toFixed(0)}%</b></span><span>Face regions <b>${plan.diagnosis.face_regions}</b></span><span>Sky <b>${Math.round(plan.diagnosis.sky_coverage * 100)}%</b></span></div>` : '';
+  const sel = selectedLayer();
+  const alphaOn = !!state?.alpha;
+  const depthMask = state?.depth?.mask || null;
+  const textCount = ui.studioTextCandidates?.regions?.length ?? null;
+  const runtime = META?.model_runtime || {};
+  const provider = runtime.preferred || (runtime.available ? 'CPUExecutionProvider' : 'Runtime unavailable');
+  const busy = ui.studioBusy ? 'disabled' : '';
+  return `${panelHead('v1.4', 'AI Studio', 'Restore, remove and upscale — each result is a normal reversible layer/asset with history and provenance.', false)}
+  <div class="studio-wrap">
+    <details class="studio-section" data-studio-section="auto" ${studioSectionOpen('auto') ? 'open' : ''}>
+      <summary><span>Auto Enhance v2</span><span class="tag blue">Profile</span></summary>
+      <div class="studio-body">
+        <label class="field"><span>Starting profile</span><select id="studio-profile">${profileOpts}</select></label>
+        <p class="studio-note">${esc(profile.description || '')}</p>
+        <p class="studio-note subtle">Natural Correction never runs face reconstruction, neural denoise or upscaling. Restoration stages are separate, optional and previewable.</p>
+        ${plan ? `${diag}<div class="studio-ops" id="studio-ops">${ops}</div><p class="studio-note subtle">${esc(plan.plan?.summary || '')}</p>` : ''}
+        <div class="btn-row">
+          <button class="btn ghost sm" type="button" data-action="studio-analyze" ${busy}>Analyse</button>
+          <button class="btn soft sm" type="button" data-action="studio-preview" ${busy}>Preview</button>
+          <button class="btn primary sm" type="button" data-action="studio-apply" ${busy}>Apply</button>
+        </div>
+      </div>
+    </details>
+
+    <details class="studio-section" data-studio-section="background" ${studioSectionOpen('background') ? 'open' : ''}>
+      <summary><span>Background &amp; transparency</span>${alphaOn ? '<span class="tag green">Alpha active</span>' : ''}</summary>
+      <div class="studio-body">
+        <label class="field"><span>Matte method</span><select id="studio-bg-method">
+          <option value="auto" ${ui.studioBgMethod === 'auto' ? 'selected' : ''}>Auto (BiRefNet if installed, else GrabCut)</option>
+          <option value="classic" ${ui.studioBgMethod === 'classic' ? 'selected' : ''}>Classic GrabCut (always available)</option>
+          <option value="birefnet" ${ui.studioBgMethod === 'birefnet' ? 'selected' : ''}>BiRefNet Lite (requires explicit model install)</option>
+        </select></label>
+        <label class="field"><span>Background</span><select id="studio-bg-mode">
+          <option value="transparent" ${ui.studioBackgroundMode === 'transparent' ? 'selected' : ''}>Transparent (real alpha)</option>
+          <option value="solid" ${ui.studioBackgroundMode === 'solid' ? 'selected' : ''}>Solid colour</option>
+          <option value="gradient" ${ui.studioBackgroundMode === 'gradient' ? 'selected' : ''}>Linear gradient</option>
+          <option value="image" ${ui.studioBackgroundMode === 'image' ? 'selected' : ''}>Uploaded image</option>
+        </select></label>
+        <div class="studio-inline"><label class="field"><span>Solid / flattened colour</span><input id="studio-bg-color" type="color" value="${esc(ui.studioBackgroundColor)}"></label>
+          <label class="field"><span>Gradient top</span><input id="studio-bg-top" type="color" value="${esc(ui.studioBackgroundTop)}"></label>
+          <label class="field"><span>Gradient bottom</span><input id="studio-bg-bottom" type="color" value="${esc(ui.studioBackgroundBottom)}"></label></div>
+        <div class="btn-row"><button class="btn ghost sm" type="button" data-action="studio-bg-upload">${icon('upload', 13)} Background image</button><span class="studio-note subtle">${ui.studioBackgroundAsset ? 'Image background ready' : 'Transparent PNG/WebP preserves real alpha'}</span></div>
+        <label class="field"><span>Edge feather (px) <output>${Number(1.2).toFixed(1)}</output></span><input id="studio-bg-feather" type="range" min="0" max="8" step="0.2" value="1.2"></label>
+        <button class="btn primary sm wide" type="button" data-action="studio-background" ${busy}>Remove background</button>
+      </div>
+    </details>
+
+    <details class="studio-section" data-studio-section="cleanup" ${studioSectionOpen('cleanup') ? 'open' : ''}>
+      <summary><span>Object, text &amp; watermark cleanup</span></summary>
+      <div class="studio-body">
+        <label class="field"><span>Inpainting method</span><select id="studio-inpaint-method">
+          <option value="auto" ${ui.studioInpaintMethod === 'auto' ? 'selected' : ''}>Auto (MI-GAN if installed, else Telea)</option>
+          <option value="telea" ${ui.studioInpaintMethod === 'telea' ? 'selected' : ''}>Telea inpainting (classic)</option>
+          <option value="migan" ${ui.studioInpaintMethod === 'migan' ? 'selected' : ''}>MI-GAN (requires explicit model install)</option>
+        </select></label>
+        <p class="studio-note subtle">Select an explicit region first; inpainting preview/apply never silently erases unselected pixels. Pixels outside the mask stay exact.</p>
+        <div class="studio-inline four"><label class="field"><span>Box X</span><input id="studio-box-x" type="number" min="0" max="1" step="0.01" value="0.35"></label><label class="field"><span>Y</span><input id="studio-box-y" type="number" min="0" max="1" step="0.01" value="0.35"></label><label class="field"><span>W</span><input id="studio-box-w" type="number" min="0.01" max="1" step="0.01" value="0.3"></label><label class="field"><span>H</span><input id="studio-box-h" type="number" min="0.01" max="1" step="0.01" value="0.3"></label></div>
+        <div class="btn-row"><button class="btn ghost sm" type="button" data-action="studio-remove-box" ${busy}>Remove boxed region</button><button class="btn ghost sm" type="button" data-action="studio-remove-mask" ${busy} ${sel?.mask ? '' : 'disabled'}>Use selected layer mask</button></div>
+        <div class="btn-row"><button class="btn soft sm" type="button" data-action="studio-detect-text" ${busy}>Detect text candidates</button>${textCount ? `<button class="btn ghost sm" type="button" data-action="studio-clean-text" ${busy}>Clean ${textCount} candidate region${textCount === 1 ? '' : 's'}</button>` : ''}</div>
+        ${textCount ? `<p class="studio-note subtle">${textCount} text-like region(s) found by classic MSER fallback. Review the list before cleanup; detection is a suggestion, never automatic deletion.</p>` : ''}
+      </div>
+    </details>
+
+    <details class="studio-section" data-studio-section="heal" ${studioSectionOpen('heal') ? 'open' : ''}>
+      <summary><span>Heal &amp; Clone brush</span>${ui.healCloneMode !== 'legacy' ? `<span class="tag blue">${esc(ui.healCloneMode)}</span>` : ''}</summary>
+      <div class="studio-body">
+        <p class="studio-note subtle">Pick a mode, then paint with the Retouch tool (R). Heal repairs via Telea; Clone copies from the source point onto a new immutable asset. Undo/history apply automatically.</p>
+        <div class="studio-inline"><label class="field"><span>Clone source X</span><input id="studio-clone-sx" type="number" min="0" max="1" step="0.01" value="${esc(ui.healCloneSource.x)}"></label><label class="field"><span>Source Y</span><input id="studio-clone-sy" type="number" min="0" max="1" step="0.01" value="${esc(ui.healCloneSource.y)}"></label></div>
+        <div class="btn-row"><button class="btn ${ui.healCloneMode === 'heal' ? 'soft' : 'ghost'} sm" type="button" data-action="studio-heal-mode" data-mode="heal">${icon('retouch', 13)} Heal brush</button><button class="btn ${ui.healCloneMode === 'clone' ? 'soft' : 'ghost'} sm" type="button" data-action="studio-heal-mode" data-mode="clone">${icon('copy', 13)} Clone brush</button><button class="btn quiet sm" type="button" data-action="studio-heal-mode" data-mode="legacy">Standard retouch</button></div>
+      </div>
+    </details>
+
+    <details class="studio-section" data-studio-section="denoise" ${studioSectionOpen('denoise') ? 'open' : ''}>
+      <summary><span>AI Denoise</span></summary>
+      <div class="studio-body">
+        <label class="field"><span>Strength <output id="studio-denoise-strength-out">45%</output></span><input id="studio-denoise-strength" type="range" min="0" max="100" step="1" value="45"></label>
+        <label class="field"><span>Noise focus</span><select id="studio-denoise-mode"><option value="balanced">Balanced</option><option value="colour">Colour noise</option><option value="luminance">Luminance noise</option></select></label>
+        <label class="field"><span>Texture preservation <output id="studio-denoise-texture-out">55%</output></span><input id="studio-denoise-texture" type="range" min="0" max="100" step="1" value="55"></label>
+        <p class="studio-note subtle">FFDNet is not installed by default; this uses deterministic OpenCV non-local means and records the actual method in provenance.</p>
+        <div class="btn-row"><button class="btn ghost sm" type="button" data-action="studio-denoise-preview" ${busy}>Preview</button><button class="btn primary sm" type="button" data-action="studio-denoise-apply" ${busy}>Apply denoise</button></div>
+      </div>
+    </details>
+
+    <details class="studio-section" data-studio-section="upscale" ${studioSectionOpen('upscale') ? 'open' : ''}>
+      <summary><span>Upscale</span></summary>
+      <div class="studio-body">
+        <div class="studio-inline"><label class="field"><span>Scale</span><select id="studio-upscale-scale"><option value="2">2×</option><option value="4">4×</option><option value="custom">Custom size</option></select></label><label class="field"><span>Width px</span><input id="studio-upscale-width" type="number" min="16" max="16384" placeholder="auto"></label><label class="field"><span>Height px</span><input id="studio-upscale-height" type="number" min="16" max="16384" placeholder="auto"></label></div>
+        <label class="studio-check"><input id="studio-upscale-sharpen" type="checkbox" checked> Restrained detail pass</label>
+        <p class="studio-note subtle">No cleared neural super-resolution artifact is shipped; deterministic Lanczos upscale is used and labelled honestly. Output updates canvas dimensions and exports at the new size.</p>
+        <div class="btn-row"><button class="btn ghost sm" type="button" data-action="studio-upscale-preview" ${busy}>Preview</button><button class="btn primary sm" type="button" data-action="studio-upscale-apply" ${busy}>Apply upscale</button></div>
+      </div>
+    </details>
+
+    <details class="studio-section" data-studio-section="face" ${studioSectionOpen('face') ? 'open' : ''}>
+      <summary><span>Portrait face detail</span><span class="tag">Opt-in</span></summary>
+      <div class="studio-body">
+        <label class="field"><span>Strength <output id="studio-face-out">35%</output></span><input id="studio-face-strength" type="range" min="0" max="100" step="1" value="35"></label>
+        <p class="studio-note subtle">No generative face restoration model is installed. This locally adjusts contrast/detail inside detected faces only; it cannot recover true missing facial features and never claims to.</p>
+        <div class="btn-row"><button class="btn ghost sm" type="button" data-action="studio-face-preview" ${busy}>Preview</button><button class="btn primary sm" type="button" data-action="studio-face-apply" ${busy}>Apply face detail</button></div>
+      </div>
+    </details>
+
+    <details class="studio-section" data-studio-section="depth" ${studioSectionOpen('depth') ? 'open' : ''}>
+      <summary><span>Depth mask &amp; lens blur</span></summary>
+      <div class="studio-body">
+        <p class="studio-note subtle">${depthMask ? 'Depth mask generated. Relative depth is approximate.' : 'Generate an editable depth proxy mask, then apply depth-aware blur.'}</p>
+        <div class="studio-inline"><label class="field"><span>Focus plane</span><input id="studio-depth-focus" type="number" min="0" max="1" step="0.05" value="0.5"></label><label class="field"><span>Falloff</span><input id="studio-depth-falloff" type="number" min="0.05" max="1" step="0.05" value="0.25"></label><label class="field"><span>Blur strength</span><input id="studio-depth-strength" type="range" min="0" max="100" value="40"></label></div>
+        <div class="btn-row"><button class="btn ghost sm" type="button" data-action="studio-depth-generate" ${busy}>Generate depth mask</button><button class="btn soft sm" type="button" data-action="studio-depth-blur" ${busy} ${depthMask ? '' : 'disabled'}>Apply depth blur</button></div>
+      </div>
+    </details>
+
+    <details class="studio-section" data-studio-section="models" ${studioSectionOpen('models') ? 'open' : ''}>
+      <summary><span>Models &amp; hardware</span><span class="tag">${runtime.available ? esc(provider.replace('ExecutionProvider', '')) : 'CPU'}</span></summary>
+      <div class="studio-body">
+        <p class="studio-note subtle">ONNX Runtime: <b>${runtime.available ? esc(runtime.version || 'available') : 'not available'}</b> · Provider: <b>${esc(provider)}</b>. Models are opt-in downloads with SHA-256 verification; none load at startup.</p>
+        <button class="btn soft sm wide" type="button" data-action="models-open">Open Model Manager</button>
+      </div>
+    </details>
+  </div>`;
+}
+
+function studioReadNumber(id, fallback) { const el = document.getElementById(id); const v = el ? Number(el.value) : NaN; return Number.isFinite(v) ? v : fallback; }
+function studioSelectedOps() {
+  if (!ui.studioPlan) return null;
+  return $$('#studio-ops input[data-studio-op]:checked').map(i => i.value);
+}
+function openPreviewModal(title, url, meta = '') {
+  ui.modalReturnFocus = document.activeElement;
+  ui.modalKind = 'preview';
+  const root = els.modalRoot;
+  root.classList.remove('hidden'); root.dataset.kind = 'preview';
+  root.setAttribute('aria-label', title);
+  root.innerHTML = `<div class="modal-card wide preview-modal" role="document"><div class="modal-head"><div><h2>${esc(title)}</h2><p>${esc(meta)}</p></div><button class="icon-btn" type="button" data-action="preview-close" aria-label="Close preview">${icon('x', 18)}</button></div><div class="modal-body preview-body" style="background:repeating-conic-gradient(#dfe7f7 0% 25%, #f4f7fd 0% 50%) 50% / 18px 18px"><img src="${url}" alt="${esc(title)} preview" style="max-width:100%;height:auto;display:block;margin:auto;border-radius:8px"></div><div class="modal-foot"><span class="about-foot-note">Preview is not applied to the project until you choose Apply.</span><button class="btn primary" type="button" data-action="preview-close">Close</button></div></div>`;
+  root.onclick = (ev) => { if (ev.target === root) closeModalRoot(); };
+  $('#modal-close-v14')?.focus?.();
+}
+async function runStudioProfile(action) {
+  if (!state || ui.studioBusy) return;
+  const startId = state.id;
+  const selEl = document.getElementById('studio-profile');
+  const profile = selEl?.value || ui.studioProfile || 'natural_correction';
+  ui.studioProfile = profile;
+  if (!(await prepareServerAction()) || !state || state.id !== startId) return;
+  const prefs = { ...autoAePrefs(), preserve_texture: true };
+  const body = { profile, preferences: prefs };
+  const checkedOps = studioSelectedOps();
+  if (action !== 'analyze' && checkedOps !== null) body.operations = checkedOps;
+  ui.studioBusy = true; setStatus(action === 'analyze' ? 'Analysing restoration plan.' : action === 'preview' ? 'Rendering studio preview.' : 'Applying studio plan.');
+  let pushed = false;
+  try {
+    if (action === 'analyze') {
+      const plan = await api(`/api/projects/${startId}/studio/auto-enhance/analyze`, { method: 'POST', body });
+      if (!state || state.id !== startId) return;
+      ui.studioPlan = plan; renderLeftPanel();
+      setStatus(`${plan.profile_name} analysed — ${plan.operations.filter(o => o.enabled).length} stage(s) ready`);
+      toast(`${plan.profile_name} plan ready. Toggle stages, then Preview or Apply.`, 'success');
+    } else if (action === 'preview') {
+      const res = await api(`/api/projects/${startId}/studio/auto-enhance/preview`, { method: 'POST', body });
+      const blob = await res.blob();
+      if (!state || state.id !== startId) return;
+      const url = URL.createObjectURL(blob);
+      openPreviewModal(`${ui.studioPlan?.profile_name || profile} preview`, url, 'Preview rendered at proxy resolution. Nothing has been committed.');
+      setStatus('Preview generated — Apply uses full-resolution assets and a single history revision');
+    } else {
+      pushHistory(); pushed = true;
+      const res = await api(`/api/projects/${startId}/studio/auto-enhance/apply`, { method: 'POST', body });
+      if (!state || state.id !== startId) { if (pushed) popHistory(); return; }
+      if (!res.changed) { if (pushed) popHistory(); toast('No matching changes were applied.', 'info'); renderAll(); return; }
+      adoptDoc(res.project, { preserveView: true }); ui.maskCache.clear(); invalidateViewCaches(true);
+      ui.studioPlan = res.plan || null; setSaveState('saved');
+      renderAll(); await Promise.all([loadPreview(), loadHistogram()]); scheduleScopes(0);
+      const appliedName = res.profile_name || 'Studio profile';
+      setStatus(`${appliedName} applied as one reversible revision`);
+      toast(`${appliedName} applied. Undo or history restore is available.`, 'success');
+    }
+  } catch (e) {
+    if (pushed) popHistory();
+    toast(e.message || 'Studio operation failed', 'error');
+  } finally {
+    if (state && state.id === startId) { ui.studioBusy = false; renderLeftPanel(); }
+    else ui.studioBusy = false;
+  }
+}
+async function runStudioBackground(modeOverride = null) {
+  if (!state || ui.studioBusy) return;
+  const startId = state.id;
+  if (!(await prepareServerAction()) || !state || state.id !== startId) return;
+  ui.studioBgMethod = document.getElementById('studio-bg-method')?.value || 'auto';
+  ui.studioBackgroundMode = document.getElementById('studio-bg-mode')?.value || 'transparent';
+  ui.studioBackgroundColor = document.getElementById('studio-bg-color')?.value || '#ffffff';
+  ui.studioBackgroundTop = document.getElementById('studio-bg-top')?.value || '#f5f8ff';
+  ui.studioBackgroundBottom = document.getElementById('studio-bg-bottom')?.value || '#cddaf0';
+  const mode = modeOverride || ui.studioBackgroundMode;
+  const background = mode === 'transparent' ? { mode: 'transparent' } : mode === 'solid' ? { mode: 'solid', color: ui.studioBackgroundColor } : mode === 'gradient' ? { mode: 'gradient', top: ui.studioBackgroundTop, bottom: ui.studioBackgroundBottom } : { mode: 'image', asset: ui.studioBackgroundAsset, scale: 1.0, offset_x: 0, offset_y: 0 };
+  if (mode === 'image' && !ui.studioBackgroundAsset) { toast('Upload a background image first.', 'info'); return; }
+  ui.studioBusy = true; let pushed = false;
+  try {
+    pushHistory(); pushed = true;
+    const res = await api(`/api/projects/${startId}/studio/background`, { method: 'POST', body: { method: ui.studioBgMethod, feather: studioReadNumber('studio-bg-feather', 1.2), background } });
+    if (!state || state.id !== startId) { if (pushed) popHistory(); return; }
+    adoptDoc(res.project, { preserveView: true }); ui.maskCache.clear(); invalidateViewCaches(true); setSaveState('saved');
+    renderAll(); await Promise.all([loadPreview(), loadHistogram()]); scheduleScopes(0);
+    setStatus(`Background removed — ${res.method}${res.provider ? ` (${res.provider})` : ''}`);
+    toast('Background removed with real alpha. Export PNG/WebP to keep transparency.', 'success');
+  } catch (e) { if (pushed) popHistory(); toast(`Background removal failed: ${e.message}`, 'error'); }
+  finally { if (state && state.id === startId) { ui.studioBusy = false; renderLeftPanel(); } else ui.studioBusy = false; }
+}
+async function runStudioObjectRemove(useMask = false, boxes = null, actionLabel = 'Object removed') {
+  if (!state || ui.studioBusy) return;
+  const startId = state.id;
+  if (useMask) { const l = selectedLayer(); if (!l?.mask) { toast('Selected layer has no mask.', 'info'); return; } }
+  if (!(await prepareServerAction()) || !state || state.id !== startId) return;
+  const sel = selectedLayer();
+  const method = document.getElementById('studio-inpaint-method')?.value || 'auto';
+  ui.studioInpaintMethod = method;
+  const body = { method };
+  if (useMask) body.mask_id = sel.mask;
+  else if (boxes) body.boxes = boxes;
+  else {
+    const x = studioReadNumber('studio-box-x', .35), y = studioReadNumber('studio-box-y', .35), w = studioReadNumber('studio-box-w', .3), h = studioReadNumber('studio-box-h', .3);
+    if (w <= 0 || h <= 0) { toast('Box width and height must be positive.', 'info'); return; }
+    body.boxes = [[x, y, w, h]];
+  }
+  ui.studioBusy = true; let pushed = false;
+  try {
+    pushHistory(); pushed = true;
+    const res = await api(`/api/projects/${startId}/studio/object-remove`, { method: 'POST', body });
+    if (!state || state.id !== startId) { if (pushed) popHistory(); return; }
+    adoptDoc(res.project, { preserveView: true }); ui.maskCache.clear(); invalidateViewCaches(true); setSaveState('saved');
+    renderAll(); await Promise.all([loadPreview(), loadHistogram()]); scheduleScopes(0);
+    setStatus(`${actionLabel} — ${res.method}${res.provider ? ` (${res.provider})` : ''}`);
+    toast(`${actionLabel}. Outside pixels preserved exactly. Undo is available.`, 'success');
+  } catch (e) { if (pushed) popHistory(); toast(`Cleanup failed: ${e.message}`, 'error'); }
+  finally { if (state && state.id === startId) { ui.studioBusy = false; renderLeftPanel(); } else ui.studioBusy = false; }
+}
+async function runStudioDetectText() {
+  if (!state || ui.studioBusy) return;
+  await prepareServerAction();
+  ui.studioBusy = true;
+  try {
+    const res = await api(`/api/projects/${state.id}/studio/detect-text`, { method: 'POST', body: {} });
+    ui.studioTextCandidates = res;
+    toast(res.count ? `${res.count} candidate text region(s) found — review before cleanup.` : 'No text-like regions found.', 'info');
+  } catch (e) { toast(`Text candidate detection failed: ${e.message}`, 'error'); }
+  finally { ui.studioBusy = false; renderLeftPanel(); }
+}
+async function runStudioCleanText() {
+  const boxes = (ui.studioTextCandidates?.regions || []).map(r => [r.x, r.y, r.w, r.h]);
+  if (!boxes.length) { toast('No text candidates to clean.', 'info'); return; }
+  await runStudioObjectRemove(false, boxes, 'Detected text regions cleaned');
+  ui.studioTextCandidates = null;
+}
+async function runStudioBackgroundUpload(file) {
+  if (!file || !state) return;
+  ui.studioBusy = true;
+  try {
+    const fd = new FormData(); fd.append('file', file);
+    const res = await api(`/api/projects/${state.id}/studio/background-asset`, { method: 'POST', body: fd });
+    ui.studioBackgroundAsset = res.asset; ui.studioBackgroundMode = 'image';
+    toast('Background image ready — choose Remove background to apply.', 'success');
+  } catch (e) { toast(`Background upload failed: ${e.message}`, 'error'); }
+  finally { ui.studioBusy = false; renderLeftPanel(); }
+}
+async function runStudioHealMode(mode) {
+  if (!state) return;
+  ui.healCloneMode = mode;
+  if (mode === 'heal' || mode === 'clone') {
+    ui.healCloneSource = { x: studioReadNumber('studio-clone-sx', .75), y: studioReadNumber('studio-clone-sy', .75) };
+    if (!isIdentityTransform()) { toast('Reset the frame before using Heal/Clone brush.', 'info'); return; }
+    ui.aePick = false; ui.tool = 'retouch'; ui.draft = null; ui.cursor = null;
+    setCalmMessage(mode === 'clone' ? 'Clone brush ready. Choose a source point in AI Studio, then paint over the target.' : 'Heal brush ready. Paint over a small defect; it is removed on a safe copy.');
+  } else setCalmMessage('Standard retouch mode restored.');
+  renderAll(); scheduleOverlay();
+}
+function studioDenoiseOpts() {
+  return { strength: studioReadNumber('studio-denoise-strength', 45), mode: document.getElementById('studio-denoise-mode')?.value || 'balanced', preserve_texture: studioReadNumber('studio-denoise-texture', 55) };
+}
+function studioUpscaleOpts() {
+  const scaleSel = document.getElementById('studio-upscale-scale')?.value || '2';
+  const w = document.getElementById('studio-upscale-width')?.value, h = document.getElementById('studio-upscale-height')?.value;
+  const body = { scale: scaleSel === 'custom' ? 2 : Number(scaleSel), sharpen: !!document.getElementById('studio-upscale-sharpen')?.checked };
+  if (scaleSel === 'custom') { if (w) body.width = Number(w); if (h) body.height = Number(h); if (!w && !h) { body.scale = 2; } }
+  return body;
+}
+async function runStudioSimple(tool, action) {
+  if (!state || ui.studioBusy) return;
+  const startId = state.id;
+  if (!(await prepareServerAction()) || !state || state.id !== startId) return;
+  let endpoint = `/api/projects/${startId}/studio/${tool}`;
+  let body = tool === 'denoise' ? studioDenoiseOpts() : tool === 'upscale' ? studioUpscaleOpts() : { strength: studioReadNumber('studio-face-strength', 35) };
+  if (action === 'preview') body.preview = true;
+  ui.studioBusy = true; let pushed = false;
+  try {
+    if (action === 'preview') {
+      const res = await api(endpoint, { method: 'POST', body });
+      const blob = await res.blob();
+      if (!state || state.id !== startId) return;
+      openPreviewModal(`${tool === 'denoise' ? 'AI Denoise' : tool === 'upscale' ? 'Upscale' : 'Face detail'} preview`, URL.createObjectURL(blob), 'Preview only — nothing has been applied to the project.');
+      setStatus('Preview ready');
+    } else {
+      pushHistory(); pushed = true;
+      const res = await api(endpoint, { method: 'POST', body });
+      if (!state || state.id !== startId) { if (pushed) popHistory(); return; }
+      adoptDoc(res.project, { preserveView: false }); ui.maskCache.clear(); invalidateViewCaches(true); setSaveState('saved');
+      renderAll(); await Promise.all([loadPreview(), loadHistogram()]); scheduleScopes(0);
+      const detail = res.output_size ? ` → ${res.output_size[0]}×${res.output_size[1]}` : '';
+      setStatus(`${tool === 'denoise' ? 'Denoise' : tool === 'upscale' ? 'Upscale' : 'Face detail'} applied${detail} (${res.method})`);
+      toast(tool === 'face_restore' ? 'Face detail applied with the honest local-detail fallback. No synthetic face model was used.' : 'Applied as a new reversible asset/revision.', 'success');
+    }
+  } catch (e) { if (pushed) popHistory(); toast(`${tool} failed: ${e.message}`, 'error'); }
+  finally { if (state && state.id === startId) { ui.studioBusy = false; renderLeftPanel(); } else ui.studioBusy = false; }
+}
+async function runStudioDepth(generate) {
+  if (!state || ui.studioBusy) return;
+  const startId = state.id;
+  if (!(await prepareServerAction()) || !state || state.id !== startId) return;
+  ui.studioBusy = true; let pushed = false;
+  try {
+    pushHistory(); pushed = true;
+    if (generate) {
+      const res = await api(`/api/projects/${startId}/studio/depth`, { method: 'POST', body: {} });
+      if (!state || state.id !== startId) { if (pushed) popHistory(); return; }
+      ui.studioDepthResult = res; adoptDoc(res.project, { preserveView: true }); setSaveState('saved');
+      renderAll(); await loadPreview(); setStatus(`Depth mask ready (${res.method})`);
+      toast('Approximate depth mask generated and saved as a revision. Inspect before using lens blur.', 'success');
+    } else {
+      const body = { focus: studioReadNumber('studio-depth-focus', .5), falloff: studioReadNumber('studio-depth-falloff', .25), strength: studioReadNumber('studio-depth-strength', 40) };
+      const res = await api(`/api/projects/${startId}/studio/depth-blur`, { method: 'POST', body });
+      if (!state || state.id !== startId) { if (pushed) popHistory(); return; }
+      adoptDoc(res.project, { preserveView: true }); ui.maskCache.clear(); invalidateViewCaches(true); setSaveState('saved');
+      renderAll(); await Promise.all([loadPreview(), loadHistogram()]); scheduleScopes(0); toast('Depth-aware blur applied as a reversible asset revision.', 'success');
+    }
+  } catch (e) { if (pushed) popHistory(); toast(`Depth operation failed: ${e.message}`, 'error'); }
+  finally { if (state && state.id === startId) { ui.studioBusy = false; renderLeftPanel(); } else ui.studioBusy = false; }
+}
+
+
+/* ------------------------------------------------------------------ v1.4 Model Manager */
+function fmtModelBytes(n) {
+  n = Number(n) || 0;
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+function modelsRuntimeText() {
+  const rt = (ui.modelsData && ui.modelsData.runtime) || META?.model_runtime || {};
+  if (!rt.available) return 'ONNX Runtime not installed — classic fallbacks remain active.';
+  return `ONNX Runtime ${rt.version || ''} · preferred ${rt.preferred || 'CPUExecutionProvider'} · available: ${(rt.providers || []).join(', ')}`;
+}
+function renderModelsModal() {
+  if (ui.modalKind !== 'models') return;
+  const root = els.modalRoot;
+  root.classList.remove('hidden'); root.dataset.kind = 'models';
+  root.setAttribute('aria-label', 'Model manager and runtime');
+  const data = ui.modelsData;
+  const job = ui.modelJobData;
+  const models = data?.models || [];
+  const rows = models.length ? models.map(m => {
+    const status = m.status || 'unknown';
+    const tone = status === 'installed' ? 'success' : status === 'available' ? 'info' : status === 'disabled' || status === 'restricted' || status === 'license_review' ? 'warning' : 'neutral';
+    const actions = [];
+    if (m.status === 'installed') {
+      actions.push(`<button class="btn ghost sm" type="button" data-action="model-verify" data-model="${esc(m.id)}">Verify</button>`);
+      actions.push(`<button class="btn ghost sm" type="button" data-action="model-disable" data-model="${esc(m.id)}">Disable</button>`);
+      actions.push(`<button class="btn quiet sm danger" type="button" data-action="model-remove" data-model="${esc(m.id)}">Remove</button>`);
+    } else if (m.status === 'disabled') {
+      actions.push(`<button class="btn soft sm" type="button" data-action="model-enable" data-model="${esc(m.id)}">Enable</button>`);
+      actions.push(`<button class="btn quiet sm danger" type="button" data-action="model-remove" data-model="${esc(m.id)}">Remove</button>`);
+    } else if (m.status === 'corrupt') {
+      if (m.installable && m.download_url && m.sha256) actions.push(`<button class="btn soft sm" type="button" data-action="model-install" data-model="${esc(m.id)}">Reinstall</button>`);
+      actions.push(`<button class="btn quiet sm danger" type="button" data-action="model-remove" data-model="${esc(m.id)}">Remove</button>`);
+    } else if (m.installable && m.download_url && m.sha256) {
+      actions.push(`<button class="btn primary sm" type="button" data-action="model-install" data-model="${esc(m.id)}">${icon('download', 13)} Install (${fmtModelBytes(m.size_bytes)})</button>`);
+    }
+    return `<article class="model-row" data-model-row="${esc(m.id)}">
+      <div class="model-main">
+        <div class="model-title"><b>${esc(m.name)}</b><span class="oc-badge" data-tone="${tone}">${esc(status.replace(/_/g, ' '))}</span><span class="model-task">${esc(m.task || '')}</span></div>
+        <p class="model-desc">${esc(m.capability || m.notices || '')}</p>
+        <div class="model-meta"><span>${fmtModelBytes(m.size_bytes)}</span><span>Code: ${esc(m.code_license || '—')}</span><span>Weights: ${esc(m.weights_license || '—')}</span><span>Rev: ${esc((m.revision || '—').slice(0, 12))}</span></div>
+        ${m.status_detail ? `<div class="model-status-note">${esc(m.status_detail)}</div>` : ''}
+        ${m.notices ? `<div class="model-notices">${esc(m.notices)}</div>` : ''}
+      </div>
+      <div class="model-actions">${actions.join('')}</div>
+    </article>`;
+  }).join('') : `<div class="pop-empty">Loading model registry…</div>`;
+  const jobModel = job?.metadata?.model_id || '';
+  const jobHtml = job ? `<div class="model-job" role="status"><div class="row"><b>${esc(job.kind || 'Model task')}</b><span>${esc(job.status)} · ${esc(job.stage || '')} ${Math.round((job.progress || 0) * 100)}%</span></div><div class="history-meter"><i style="width:${Math.round((job.progress || 0) * 100)}%"></i></div><p class="studio-note subtle">${esc(job.message || '')}</p>${job.error ? `<p class="history-warning">${esc(job.error)}</p>` : ''}<div class="btn-row">${job.status === 'queued' || job.status === 'running' ? `<button class="btn ghost sm" type="button" data-action="model-job-cancel">Cancel download</button>` : ''}${(job.status === 'failed' || job.status === 'cancelled') && jobModel ? `<button class="btn soft sm" type="button" data-action="model-install" data-model="${esc(jobModel)}">Retry install</button>` : ''}</div></div>` : '';
+  root.innerHTML = `<div class="modal-card wide models-modal" role="document">
+    <div class="modal-head"><div><p class="panel-kicker">Local-first model runtime</p><h2>Model Manager</h2><p>Models are optional and never downloaded or loaded automatically. Downloads use pinned HTTPS sources, temporary staging and SHA-256 verification; missing or corrupt models never block the editor.</p></div><button class="icon-btn" type="button" data-action="models-close" aria-label="Close model manager">${icon('x', 18)}</button></div>
+    <div class="modal-body models-body">
+      <div class="model-runtime"><span>${esc(modelsRuntimeText())}</span><span>${fmtModelBytes(data?.storage_usage_bytes || 0)} used</span></div>
+      ${jobHtml}
+      <div class="model-list">${rows}</div>
+      <p class="history-offline-note">Curated priorities: MI-GAN removal and BiRefNet Lite mattes are installable with verified MIT artifacts. FFDNet, Real-ESRGAN, MediaPipe, GFPGAN, SAM 2, PaddleOCR and other candidates stay non-installable until artifact hashes, runtime adapters and weight licences are verified. Non-commercial/restricted weights (CodeFormer, BRIA RMBG, DFDNet) are never downloaded in the default build.</p>
+    </div>
+    <div class="modal-foot"><span class="about-foot-note">No model is loaded at startup; sessions are lazily loaded and cache-bounded.</span><button class="btn soft" type="button" data-action="model-unload">Unload sessions</button><button class="btn primary" type="button" data-action="models-close">Close</button></div>
+  </div>`;
+  root.onclick = (ev) => { if (ev.target === root) closeModalRoot(); };
+}
+async function loadModelsData() {
+  try {
+    ui.modelsData = await api('/api/models');
+    if (ui.modalKind === 'models') renderModelsModal();
+    return ui.modelsData;
+  } catch (e) { toast(`Could not load model registry: ${e.message}`, 'error'); return null; }
+}
+function openModelsModal() {
+  closePopovers();
+  ui.modalReturnFocus = document.activeElement;
+  ui.modalKind = 'models';
+  ui.modelsData = ui.modelsData || null;
+  renderModelsModal();
+  try { document.querySelector('.models-modal .icon-btn')?.focus({ preventScroll: true }); } catch (_) {}
+  loadModelsData();
+  if (ui.modelInstallJob) pollModelJob(ui.modelInstallJob);
+}
+let modelPollTimer = null;
+async function pollModelJob(jobId) {
+  clearTimeout(modelPollTimer);
+  if (!jobId) return;
+  try {
+    const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+    ui.modelJobData = job;
+    if (ui.modalKind === 'models') renderModelsModal();
+    if (['queued', 'running'].includes(job.status)) {
+      modelPollTimer = setTimeout(() => pollModelJob(jobId), 450);
+    } else {
+      ui.modelInstallJob = null;
+      await loadModelsData();
+      if (ui.modalKind === 'models') { ui.modelJobData = job; renderModelsModal(); }
+      if (job.status === 'succeeded') toast('Model downloaded and verified.', 'success');
+      else if (job.status === 'cancelled') toast('Model download cancelled.', 'info');
+      else toast(`Model download failed: ${job.error || 'unknown error'}`, 'error');
+    }
+  } catch (e) { modelPollTimer = setTimeout(() => pollModelJob(jobId), 900); }
+}
+async function onModelAction(action, el) {
+  const id = el.dataset.model;
+  try {
+    if (action === 'model-install' && id) {
+      const res = await api(`/api/models/${encodeURIComponent(id)}/install`, { method: 'POST', body: {} });
+      if (res.already_installed) { toast('Model is already installed and verified.', 'info'); await loadModelsData(); return; }
+      ui.modelInstallJob = res.job_id; ui.modelJobData = res.job || null;
+      renderModelsModal(); pollModelJob(res.job_id);
+    } else if (action === 'model-job-cancel' && ui.modelInstallJob) {
+      await api(`/api/jobs/${encodeURIComponent(ui.modelInstallJob)}/cancel`, { method: 'POST', body: {} });
+    } else if (action === 'model-remove' && id) {
+      if (!confirm('Remove this downloaded model file? The manifest entry stays and can be reinstalled later.')) return;
+      const res = await api(`/api/models/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast(res.removed ? 'Model file removed.' : 'Model was not installed.', 'info');
+      await loadModelsData();
+    } else if (action === 'model-disable' && id) {
+      await api(`/api/models/${encodeURIComponent(id)}/disable`, { method: 'POST', body: {} });
+      await loadModelsData(); toast('Model disabled; it will not load until re-enabled.', 'info');
+    } else if (action === 'model-enable' && id) {
+      await api(`/api/models/${encodeURIComponent(id)}/enable`, { method: 'POST', body: {} });
+      await loadModelsData(); toast('Model enabled.', 'info');
+    } else if (action === 'model-verify' && id) {
+      const res = await api(`/api/models/${encodeURIComponent(id)}/verify`, { method: 'POST', body: {} });
+      toast(res.valid ? 'Model checksum verified.' : `Model verification failed: ${res.reason || res.status}`, res.valid ? 'success' : 'error');
+      await loadModelsData();
+    } else if (action === 'model-unload') {
+      const res = await api('/api/models/unload', { method: 'POST', body: {} });
+      toast(`Unloaded ${res.unloaded || 0} model session(s).`, 'info');
+    } else if (action === 'models-close') {
+      closeModalRoot();
+    }
+  } catch (e) { toast(e.message || 'Model action failed', 'error'); }
+}
+function onUtilityClick(ev) {
+  const tr = ev.target.closest('[data-action]'); if (!tr) return;
+  const action = tr.dataset.action || '';
+  if (action === 'preview-close') { ev.preventDefault(); closeModalRoot(); return; }
+  if (action.startsWith('model-') || action === 'models-close') { ev.preventDefault(); onModelAction(action, tr); }
+}
+
+/* ------------------------------------------------------------------ first-launch chooser & templates */
+const WELCOME_TASKS = [
+  ['enhance', 'Enhance a photo', 'natural_photo'],
+  ['restore', 'Restore old / low-quality', 'old_photo'],
+  ['portrait', 'Edit a portrait', 'portrait'],
+  ['background', 'Remove background', 'transparent_asset'],
+  ['remove', 'Remove object or text', 'remove_object'],
+  ['product', 'Prepare a product image', 'product_cutout'],
+  ['precision', 'Open precision editor', 'blank_precision'],
+];
+const WELCOME_TEMPLATES = [
+  ['natural_photo', 'Natural Photo'], ['portrait', 'Portrait'], ['low_light', 'Low Light'], ['old_photo', 'Old Photo'],
+  ['landscape', 'Landscape'], ['product_cutout', 'Product Cutout'], ['social_web', 'Social / Web Image'],
+  ['transparent_asset', 'Transparent Asset'], ['print_prep', 'Print Preparation'], ['blank_precision', 'Blank Precision Project'],
+];
+const welcomeEnabled = () => localStorage.getItem('rg-welcome-enabled') !== '0';
+const welcomeDone = () => localStorage.getItem('rg-welcome-done') === '1';
+function renderWelcomeChooser(force = false) {
+  const el = document.getElementById('welcome-chooser'); if (!el) return;
+  const show = !!force || (welcomeEnabled() && !welcomeDone());
+  ui.welcomeVisible = show;
+  el.classList.toggle('hidden', !show);
+  if (!show) return;
+  el.innerHTML = `<div class="welcome-card">
+    <div class="welcome-head"><b>What would you like to do?</b><button class="btn quiet sm" type="button" data-welcome-skip>Skip</button></div>
+    <div class="welcome-tasks">${WELCOME_TASKS.map(([id, label]) => `<button class="welcome-task" type="button" data-welcome-task="${id}">${esc(label)}</button>`).join('')}</div>
+    <div class="welcome-templates"><label class="field"><span>Or start from a template</span><select id="welcome-template"><option value="">Choose a template…</option>${WELCOME_TEMPLATES.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}</select></label><button class="btn soft sm" type="button" data-welcome-template-go>Open photo</button></div>
+    <p class="welcome-note">First-launch help only. Skip remembers your choice; templates create ordinary reversible RasterGator projects.</p>
+  </div>`;
+  el.querySelector('[data-welcome-skip]').onclick = () => { localStorage.setItem('rg-welcome-done', '1'); renderWelcomeChooser(); };
+  el.querySelectorAll('[data-welcome-task]').forEach(b => b.onclick = () => {
+    const found = WELCOME_TASKS.find(t => t[0] === b.dataset.welcomeTask);
+    if (found) startWelcomeFlow(found[0], found[2]);
+  });
+  const go = () => { const val = document.getElementById('welcome-template')?.value; if (val) startWelcomeFlow(null, val); else toast('Choose a template first, or pick a task above.', 'info'); };
+  el.querySelector('[data-welcome-template-go]').onclick = go;
+  document.getElementById('welcome-template').onchange = (ev) => { if (ev.target.value) startWelcomeFlow(null, ev.target.value); };
+}
+function startWelcomeFlow(task, template) {
+  ui.pendingFlow = { task, template: template || 'natural_photo' };
+  localStorage.setItem('rg-welcome-done', '1');
+  renderWelcomeChooser();
+  if (els.fileImport) els.fileImport.click();
+}
+async function applyPendingFlow(doc) {
+  const flow = ui.pendingFlow; ui.pendingFlow = null;
+  if (!flow || !state || state.id !== doc.id) return;
+  const task = flow.task || '';
+  const template = flow.template || '';
+  const openStudio = () => openTab('studio', { openDrawerOnMobile: true });
+  const profileFor = { restore: 'old_photo_repair', portrait: 'portrait_restore', low_light: 'low_light_recovery', old_photo: 'old_photo_repair', product_cutout: 'product_cutout' };
+  if (template === 'blank_precision' || task === 'precision') {
+    ui.tab = 'adjust'; renderAll(); return;
+  }
+  if (template === 'social_web') { ui.exportPreset = 'web_social'; openTab('adjust'); setStatus('Web / Social export preset ready.'); openExportModal(); return; }
+  if (template === 'print_prep') { ui.exportPreset = 'print'; openTab('adjust'); setStatus('Print export preset ready.'); openExportModal(); return; }
+  if (task === 'background' || template === 'transparent_asset' || task === 'product' || template === 'product_cutout') {
+    openTab('studio'); await runStudioBackground('transparent'); return;
+  }
+  if (task === 'remove' || template === 'remove_object') {
+    openTab('studio'); setStatus('Choose box, detect text, or paint a mask, then remove the selected region.'); return;
+  }
+  const prof = profileFor[template] || profileFor[task] || null;
+  if (prof && META?.studio?.profiles?.[prof]) {
+    ui.studioProfile = prof; ui.studioPlan = null; openTab('studio');
+    setStatus(`${META.studio.profiles[prof].name} workspace ready — analyse or preview before applying.`);
+    return;
+  }
+  ui.tab = 'adjust'; renderAll();
+}
+
 function renderLeftPanel() {
   if (!state || !els.leftPanel) {
     if (els.leftPanel) els.leftPanel.innerHTML = `<div class="panel-head"><p class="panel-kicker">RasterGator</p><h2 class="panel-title">Welcome</h2><p class="panel-sub">Open a photo to begin. Edits are layered, local and reversible.</p></div><div class="notice"><span>${icon('leaf', 16)}</span><div>No photo open yet. Use <b>Open a photo</b> or try the demo valley to explore every tool.</div></div>`;
@@ -873,6 +1457,7 @@ function renderLeftPanel() {
   else if (ui.tab === 'presets') html = renderPresetsPanel();
   else if (ui.tab === 'sky') html = renderSkyPanel();
   else if (ui.tab === 'reference') html = renderReferencePanel();
+  else if (ui.tab === 'studio') html = renderStudioPanel();
   els.leftPanel.innerHTML = html;
   if (keepScroll != null) els.leftPanel.scrollTop = keepScroll;
 }
@@ -892,7 +1477,7 @@ function onPanelClick(ev) {
   }
 }
 async function handleAction(action, el, ev) {
-  if (!state && action !== 'upload-reference') return;
+  if (!state && action !== 'upload-reference' && action !== 'models-open') return;
   const sel = selectedLayer();
   switch (action) {
     case 'select-layer': selectLayer(el.dataset.layer); break;
@@ -999,6 +1584,25 @@ async function handleAction(action, el, ev) {
     case 'ae-analysis': openAutoAnalysisModal(); break;
     case 'ae-wb-pick': toggleAePick(); break;
     case 'ae-prefs': openPrefsPopover(); break;
+    case 'studio-analyze': await runStudioProfile('analyze'); break;
+    case 'studio-preview': await runStudioProfile('preview'); break;
+    case 'studio-apply': await runStudioProfile('apply'); break;
+    case 'studio-background': await runStudioBackground(); break;
+    case 'studio-bg-upload': els.fileStudioBg?.click(); break;
+    case 'studio-remove-box': await runStudioObjectRemove(false); break;
+    case 'studio-remove-mask': await runStudioObjectRemove(true); break;
+    case 'studio-detect-text': await runStudioDetectText(); break;
+    case 'studio-clean-text': await runStudioCleanText(); break;
+    case 'studio-heal-mode': await runStudioHealMode(el.dataset.mode); break;
+    case 'studio-denoise-preview': await runStudioSimple('denoise', 'preview'); break;
+    case 'studio-denoise-apply': await runStudioSimple('denoise', 'apply'); break;
+    case 'studio-upscale-preview': await runStudioSimple('upscale', 'preview'); break;
+    case 'studio-upscale-apply': await runStudioSimple('upscale', 'apply'); break;
+    case 'studio-face-preview': await runStudioSimple('face-restore', 'preview'); break;
+    case 'studio-face-apply': await runStudioSimple('face-restore', 'apply'); break;
+    case 'studio-depth-generate': await runStudioDepth(true); break;
+    case 'studio-depth-blur': await runStudioDepth(false); break;
+    case 'models-open': openModelsModal(); break;
     default: break;
   }
 }
@@ -1061,6 +1665,19 @@ function liveOutputFor(el, value) {
 function onPanelInput(ev) {
   const el = ev.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+  if (el.id && el.id.startsWith('studio-')) {
+    if (el.id === 'studio-denoise-strength') { const o = document.getElementById('studio-denoise-strength-out'); if (o) o.textContent = `${el.value}%`; }
+    if (el.id === 'studio-denoise-texture') { const o = document.getElementById('studio-denoise-texture-out'); if (o) o.textContent = `${el.value}%`; }
+    if (el.id === 'studio-face-strength') { const o = document.getElementById('studio-face-out'); if (o) o.textContent = `${el.value}%`; }
+    if (el.id === 'studio-bg-method') ui.studioBgMethod = el.value;
+    if (el.id === 'studio-inpaint-method') ui.studioInpaintMethod = el.value;
+    if (el.id === 'studio-bg-mode') ui.studioBackgroundMode = el.value;
+    if (el.id === 'studio-bg-color') ui.studioBackgroundColor = el.value;
+    if (el.id === 'studio-bg-top') ui.studioBackgroundTop = el.value;
+    if (el.id === 'studio-bg-bottom') ui.studioBackgroundBottom = el.value;
+    if (el.id === 'studio-profile') { ui.studioProfile = el.value; ui.studioPlan = null; renderLeftPanel(); }
+    return;
+  }
   if (el.matches('[data-ae]')) { onAeInput(ev); return; }
   if (el.matches('input[type="range"][data-adj]')) {
     const key = el.dataset.adj; const sel = selectedLayer(); if (!sel || sel.type !== 'adjustment') return;
@@ -1109,6 +1726,10 @@ function onPanelInput(ev) {
 function onPanelChange(ev) {
   const el = ev.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+  if (el.id === 'studio-inpaint-method') { ui.studioInpaintMethod = el.value; return; }
+  if (el.id === 'studio-clone-sx' || el.id === 'studio-clone-sy') { ui.healCloneSource = { x: studioReadNumber('studio-clone-sx', .75), y: studioReadNumber('studio-clone-sy', .75) }; return; }
+  if (el.id === 'studio-bg-method' || el.id === 'studio-bg-mode') { onPanelInput(ev); return; }
+  if (el.id && el.id.startsWith('studio-')) return;
   if (el.matches('[data-ae], [data-ae-check]')) { onAeChange(ev); return; }
   if (el.matches('input[data-adj]') && el.type === 'range') {
     ui.activeSlider = null;
@@ -1536,11 +2157,26 @@ function renderPrefsPopover() {
   const on = autoEnhanceOnImport();
   els.popPrefs.innerHTML = `<div class="pop-title"><h3>Preferences</h3><span>saved on this device</span></div>
     <label class="pref-row"><input type="checkbox" id="pref-auto-import" ${on ? 'checked' : ''}><span><b>Auto-enhance newly opened photos</b><small>Runs once right after a new photo import, as one undoable layer. Never runs on the demo, reopened projects, references, skies or overlays.</small></span></label>
-    <div class="notice" style="margin-top:9px"><span>${icon('info', 15)}</span><div>Auto Enhance always keeps scene mood and texture protection editable only as protections — texture preservation cannot be disabled.</div></div>`;
+    <label class="pref-row"><input type="checkbox" id="pref-welcome" ${welcomeEnabled() ? 'checked' : ''}><span><b>Show the first-launch task chooser</b><small>Compact, inline start cards for enhancing, restoring, portraits, background removal, cleanup and templates. You can also reopen it from Home, Ctrl+K, or the top-bar Workspace menu.</small></span></label>
+    <div class="btn-row" style="margin-top:8px"><button class="btn ghost sm" type="button" id="pref-welcome-reset">Reset chooser &amp; show now</button></div>
+    <div class="notice" style="margin-top:9px"><span>${icon('info', 15)}</span><div>Auto Enhance always keeps scene mood and texture protection editable only as protections - texture preservation cannot be disabled.</div></div>`;
   const cb = $('#pref-auto-import', els.popPrefs);
   if (cb) cb.onchange = () => {
     localStorage.setItem(AE_IMPORT_PREF_KEY, cb.checked ? '1' : '0');
     toast(cb.checked ? 'New photos will be auto-enhanced on import.' : 'Auto Enhance on import is off. New photos open untouched.', 'info');
+  };
+  const wc = $('#pref-welcome', els.popPrefs);
+  if (wc) wc.onchange = () => {
+    localStorage.setItem('rg-welcome-enabled', wc.checked ? '1' : '0');
+    if (wc.checked) localStorage.removeItem('rg-welcome-done');
+    toast(wc.checked ? 'First-launch task chooser will appear when no photo is open.' : 'First-launch task chooser hidden. Reopen any time from Home or Ctrl+K.', 'info');
+  };
+  const wr = $('#pref-welcome-reset', els.popPrefs);
+  if (wr) wr.onclick = () => {
+    localStorage.setItem('rg-welcome-enabled', '1'); localStorage.removeItem('rg-welcome-done');
+    renderPrefsPopover();
+    if (!state) { renderWelcomeChooser(true); setStatus('Task chooser shown.'); }
+    else toast('Chooser reset — it appears the next time no photo is open, or via Home / Ctrl+K.', 'info');
   };
 }
 
@@ -1770,6 +2406,9 @@ const HISTORY_OP_LABELS = {
   reference_match: 'Reference match', overlay_add: 'Overlay', retouch: 'Retouch', crop: 'Crop', rotate: 'Rotate',
   flip: 'Flip', white_balance_pick: 'White-balance picker', undo: 'Undo', redo: 'Redo',
   revision_restore: 'Revision restore', snapshot_restore: 'Snapshot restore', recovery: 'Recovery', other: 'Edit',
+  background_remove: 'Background removal', object_remove: 'Object cleanup', denoise: 'AI Denoise', upscale: 'Upscale',
+  face_restore: 'Face detail', depth_mask: 'Depth map', depth_blur: 'Depth blur', studio_restore: 'Studio restore',
+  heal_clone: 'Heal / Clone',
 };
 function historyOpLabel(op) { return HISTORY_OP_LABELS[op] || 'Edit'; }
 function fmtBytes(n) {
@@ -2516,13 +3155,26 @@ async function submitBrush(strokes) {
 }
 async function submitRetouch(strokes) {
   if (!(await prepareServerAction())) return;
+  const studioMode = ui.healCloneMode || 'legacy';
   pushHistory();
   try {
-    setStatus('Healing a safe copy…'); setCalmMessage('Healing on a copy. If it is not right, undo brings the photo straight back.');
+    if (studioMode === 'heal' || studioMode === 'clone') {
+      setStatus(studioMode === 'clone' ? 'Cloning from the selected source.' : 'Healing on a safe copy.');
+      const body = { mode: studioMode, strokes, radius: 0.02, feather: 1.0 };
+      if (studioMode === 'clone') body.source = { x: ui.healCloneSource.x, y: ui.healCloneSource.y };
+      const res = await api(`/api/projects/${pid()}/studio/heal-clone`, { method: 'POST', body });
+      if (studioMode === 'clone') ui.beforeBitmap = null;
+      adoptDoc(res.project, { preserveView: true }); setSaveState('saved');
+      renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
+      setStatus(`${studioMode === 'clone' ? 'Clone' : 'Heal'} applied as a new asset (${res.method})`);
+      toast(`${studioMode === 'clone' ? 'Clone stamp' : 'Heal brush'} applied. Undo restores the previous version.`, 'success');
+      return;
+    }
+    setStatus('Healing a safe copy.'); setCalmMessage('Healing on a copy. If it is not right, undo brings the photo straight back.');
     const res = await api(`/api/projects/${pid()}/retouch`, { method: 'POST', body: { strokes, radius: 6 } });
     ui.beforeBitmap = null; adoptDoc(res.project, { preserveView: true }); setSaveState('saved');
     renderAll(); await Promise.all([loadPreview(), loadHistogram()]);
-    setStatus('Retouch applied to a new copy — original still preserved'); toast('Healed a copy. Undo restores the previous version.', 'success');
+    setStatus('Retouch applied to a new copy - original still preserved'); toast('Healed a copy. Undo restores the previous version.', 'success');
   } catch (e) { popHistory(); toast(`Retouch failed: ${e.message}`, 'error'); }
 }
 
@@ -2647,6 +3299,7 @@ function commandCatalog() {
       ['presets', 'Looks', 'One-click starting points you can refine', 'sparkle'],
       ['sky', 'Sky', 'Replace the sky with an editable layer', 'cloud'],
       ['reference', 'Tone reference', 'Match the palette and light of another photo', 'droplet'],
+      ['studio', 'AI Studio', 'Restoration profiles, background removal, cleanup, denoise, upscale and models', 'wand'],
     ];
     for (const [id, label, hint, ic] of tabs) add(`tab-${id}`, 'Go to', `Go to ${label}`, hint, ic, () => openTab(id, { openDrawerOnMobile: true }), `tab panel ${id} open show`);
     add('edit-undo', 'Edit', 'Undo', 'Step back one change · Ctrl+Z', 'undo', () => undo(), 'back revert previous');
@@ -2671,6 +3324,8 @@ function commandCatalog() {
       add('history-restore-previous', 'History', 'Restore Previous Revision', 'Restore the saved revision before the current head', 'restore', () => restorePreviousRevisionCommand(), 'history previous undo restore revision');
     }
     add('view-focus', 'View', ui.focus ? 'Leave Calm Focus' : 'Enter Calm Focus', 'Keep only the canvas and current tools · F', 'leaf', () => setFocus(!ui.focus), 'zen minimal hide panels');
+    add('studio-open', 'Studio', 'Open AI Studio', 'Auto Enhance v2 profiles, background removal and pixel tools', 'wand', () => openTab('studio', { openDrawerOnMobile: true }), 'ai restore studio background remove denoise upscale face depth');
+    add('models-open', 'Studio', 'Open Model Manager', 'Optional ONNX models, checksums, runtime providers and storage', 'shield', () => openModelsModal(), 'models onnx runtime migan birefnet download install');
     add('view-fit', 'View', 'Fit photo to screen', 'Reset zoom and pan · 0', 'fit', () => resetView(), 'zoom reset');
     add('view-motion', 'View', ui.reducedMotion ? 'Use normal motion' : 'Reduce motion', 'Minimise animations and transitions', 'leaf', () => setReducedMotion(!ui.reducedMotion), 'animation accessibility');
   }
@@ -2678,6 +3333,7 @@ function commandCatalog() {
     add(`theme-${t.id}`, 'Theme', `Use theme: ${t.name}`, t.note, 'palette', () => { applyTheme(t.id); setStatus(`Theme: ${t.name}`); }, `appearance colours ${t.id} ${t.mode}`, t.swatch?.[1] || '');
   }
   add('prefs-open', 'Preferences', 'Open preferences', 'Auto-enhance on import and other saved choices', 'sliders', () => openPrefsPopover(), 'settings preferences local');
+  add('welcome-open', 'Preferences', 'Show task chooser / templates', 'Reopen the first-launch workflow chooser and starter templates', 'sparkle', () => { closePalette(); if (state) { ui.tab = 'adjust'; renderAll(); toast('Close this project or open Home to see the chooser; templates can be reopened here any time.', 'info'); } else { renderWelcomeChooser(true); } }, 'welcome start template choose first launch home');
   add('prefs-ae-import', 'Preferences', `Auto-enhance new photos on import: ${autoEnhanceOnImport() ? 'On' : 'Off'}`, 'Toggle the ON-by-default import preference', 'sparkle', () => {
     const next = !autoEnhanceOnImport(); localStorage.setItem(AE_IMPORT_PREF_KEY, next ? '1' : '0'); renderPrefsPopover();
     toast(next ? 'New photos will be auto-enhanced on import.' : 'Auto Enhance on import is off. New photos open untouched.', 'info');
@@ -2761,35 +3417,232 @@ function onPaletteKey(ev) {
 }
 
 /* ------------------------------------------------------------------ export modal */
+function exportPresetById(id) { return (META?.export_presets || {})[id] || null; }
+function exportOptionsFromForm() {
+  const val = (id) => document.getElementById(id)?.value ?? '';
+  const checked = (id) => !!document.getElementById(id)?.checked;
+  const preset = val('exp-preset');
+  const opts = {
+    preset: preset && preset !== 'custom' ? preset : null,
+    format: val('exp-format') || 'jpeg',
+    quality: Number(val('exp-quality') || 92),
+    resample: val('exp-resample') || 'lanczos',
+    sharpen: checked('exp-sharpen'),
+    preserve_exif: checked('exp-exif'),
+    preserve_iptc: checked('exp-iptc'),
+    preserve_xmp: checked('exp-xmp'),
+    preserve_icc: checked('exp-icc'),
+    background_color: val('exp-bg-color') || '#ffffff',
+  };
+  const w = val('exp-width').trim(), h = val('exp-height').trim(), pct = val('exp-percent').trim();
+  if (w) opts.width = Number(w);
+  if (h) opts.height = Number(h);
+  if (pct) opts.percent = Number(pct);
+  const alpha = val('exp-alpha');
+  if (alpha === 'preserve') opts.preserve_alpha = true;
+  else if (alpha === 'flatten') opts.preserve_alpha = false;
+  if (preset && preset !== 'custom') opts.preset = preset;
+  if (!opts.preset) delete opts.preset;
+  return opts;
+}
+function exportQueryString(opts) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(opts || {})) {
+    if (v === null || v === undefined || v === '') continue;
+    q.set(k, typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v));
+  }
+  return q.toString();
+}
+function applyExportPresetToForm() {
+  const id = document.getElementById('exp-preset')?.value;
+  const preset = exportPresetById(id);
+  if (!preset) return;
+  const set = (eid, v) => { const e = document.getElementById(eid); if (e) e.value = v; };
+  set('exp-format', preset.format || 'jpeg');
+  set('exp-quality', String(preset.quality || 92));
+  set('exp-resample', 'lanczos');
+  const sh = document.getElementById('exp-sharpen'); if (sh) sh.checked = !!preset.sharpen;
+  const alpha = document.getElementById('exp-alpha'); if (alpha) alpha.value = preset.preserve_alpha ? 'preserve' : 'auto';
+  // Preset handles max long edge/original dimensions server-side; clear custom pixel fields.
+  set('exp-width', ''); set('exp-height', ''); set('exp-percent', '');
+  if (preset.format === 'png') set('exp-quality', '100');
+  scheduleExportEstimate(0);
+}
+function renderExportBatchUI() {
+  const list = document.getElementById('exp-batch-list'); if (!list) return;
+  const q = ui.exportQueue || [];
+  list.innerHTML = q.length ? q.map((it, i) => `<div class="batch-row"><span>${esc(it.name || it.project_id)}</span><small>${esc((it.options?.preset || 'custom') + ' · ' + (it.options?.format || 'jpeg'))}</small><button class="icon-btn sm" type="button" data-batch-remove="${i}" aria-label="Remove from batch queue">${icon('x', 13)}</button></div>`).join('') : '<div class="pop-empty small">Batch queue is empty. Add the current project, then run the queue.</div>';
+  list.querySelectorAll('[data-batch-remove]').forEach(b => b.onclick = () => { ui.exportQueue.splice(Number(b.dataset.batchRemove), 1); renderExportBatchUI(); });
+  const runBtn = document.getElementById('exp-run-batch'); if (runBtn) runBtn.disabled = !q.length || !!ui.exportBatchJob;
+  const cancelBtn = document.getElementById('exp-cancel-batch'); if (cancelBtn) cancelBtn.classList.toggle('hidden', !ui.exportBatchJob);
+  const prog = document.getElementById('exp-batch-progress');
+  if (prog) {
+    const job = ui.exportBatchJob;
+    prog.innerHTML = job ? `<div class="row"><span>${esc(job.status)} · ${esc(job.stage || '')}</span><span>${Math.round((job.progress || 0) * 100)}%</span></div><div class="history-meter"><i style="width:${Math.round((job.progress || 0) * 100)}%"></i></div>${job.error ? `<p class="history-warning">${esc(job.error)}</p>` : ''}` : '';
+  }
+  const results = document.getElementById('exp-batch-results');
+  if (results) {
+    const res = ui.exportBatchResult;
+    if (!res) { results.innerHTML = ''; return; }
+    const rows = (res.results || []).map(r => r.ok ? `<div class="batch-result ok">${icon('check', 13)} <a href="/api/exports/${encodeURIComponent(res.batch_id || ui.exportBatchToken || '')}/${encodeURIComponent(r.file)}" download>${esc(r.file)}</a><span>${r.width || '?'}×${r.height || '?'} · ${fmtModelBytes(r.bytes || 0)}</span></div>` : `<div class="batch-result fail">${icon('info', 13)} <span>${esc(r.project_id || 'Project')} — ${esc(r.error || 'failed')}</span></div>`).join('');
+    const failed = (res.results || []).some(r => !r.ok);
+    results.innerHTML = rows + (failed ? `<button class="btn ghost sm" type="button" id="exp-retry-batch">Retry failed</button>` : '');
+    const retry = document.getElementById('exp-retry-batch');
+    if (retry) retry.onclick = () => {
+      const failedIds = new Set((res.results || []).filter(r => !r.ok).map(r => r.project_id));
+      const items = (ui.exportBatchLastItems || []).filter(it => failedIds.has(it.project_id));
+      if (items.length) runExportBatch(items);
+    };
+  }
+}
+let exportEstimateTimer = null;
+function scheduleExportEstimate(delay = 250) {
+  clearTimeout(exportEstimateTimer);
+  exportEstimateTimer = setTimeout(updateExportEstimate, delay);
+}
+async function updateExportEstimate() {
+  if (!state || ui.modalKind !== 'export') return;
+  const seq = ++ui.exportEstimateSeq;
+  const opts = exportOptionsFromForm();
+  const el = document.getElementById('exp-estimate');
+  if (el) el.textContent = 'Estimating…';
+  try {
+    const res = await api(`/api/projects/${state.id}/export/estimate?${exportQueryString(opts)}`);
+    if (seq !== ui.exportEstimateSeq || ui.modalKind !== 'export') return;
+    const e = res.estimate || {};
+    ui.exportEstimate = e;
+    if (el) el.innerHTML = `<b>${e.width} × ${e.height} px</b> · ${esc(String(e.format || '').toUpperCase())} · ~${fmtModelBytes(e.estimated_bytes || 0)} · ${e.has_alpha ? 'alpha preserved' : 'opaque output'}`;
+  } catch (e) {
+    if (seq === ui.exportEstimateSeq && el) el.textContent = e.message || 'Estimate unavailable';
+  }
+}
+async function pollExportBatch(jobId) {
+  if (!jobId) return;
+  try {
+    const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+    ui.exportBatchJob = ['queued', 'running'].includes(job.status) ? job : null;
+    if (['succeeded', 'failed', 'cancelled'].includes(job.status)) {
+      ui.exportBatchJob = null;
+      ui.exportBatchResult = job.result || (job.status === 'failed' ? { results: [], batch_id: ui.exportBatchToken } : null);
+      ui.exportBatchToken = job.result?.batch_id || ui.exportBatchToken;
+      ui.exportBatchLastJob = job;
+      if (ui.modalKind === 'export') renderExportBatchUI();
+      if (job.status === 'succeeded') toast('Batch export complete.', 'success');
+      else if (job.status === 'failed') toast(`Batch export failed: ${job.error || ''}`, 'error');
+      else if (job.status === 'cancelled') toast('Batch export cancelled.', 'info');
+      return;
+    }
+    if (ui.modalKind === 'export') renderExportBatchUI();
+    setTimeout(() => pollExportBatch(jobId), 500);
+  } catch (e) { setTimeout(() => pollExportBatch(jobId), 900); }
+}
+async function runExportBatch(items) {
+  if (!items?.length) return;
+  ui.exportBatchLastItems = items.map(it => ({ project_id: it.project_id, options: clone(it.options) }));
+  const payload = { items: items.map(it => ({ project_id: it.project_id, options: it.options })) };
+  try {
+    const res = await api('/api/export/batch', { method: 'POST', body: payload });
+    ui.exportBatchToken = res.batch_id;
+    ui.exportBatchResult = null;
+    ui.exportBatchJob = res.job || { status: 'queued', progress: 0.01, stage: 'queued' };
+    renderExportBatchUI();
+    pollExportBatch(res.job_id);
+  } catch (e) { toast(`Could not start batch export: ${e.message}`, 'error'); }
+}
 function openExportModal() {
   if (!state) return;
+  closePopovers();
+  ui.modalReturnFocus = document.activeElement;
+  ui.modalKind = 'export';
   const W = state.canvas.width, H = state.canvas.height; const tr = state.transform || {};
   const root = els.modalRoot;
-  root.innerHTML = `<div class="modal-card"><div class="modal-head"><div><h2>Export photo</h2><p>Full resolution, colour-managed sRGB. Layered project and original stay untouched.</p></div><button class="icon-btn" id="modal-close" type="button">${icon('x', 18)}</button></div>
-    <div class="modal-body">
-      <div class="row"><span class="stat-pill">${icon('image', 14)} ${W} × ${H} px source</span>${tr.crop ? '<span class="stat-pill">Cropped</span>' : ''}${tr.rotate ? `<span class="stat-pill">${tr.rotate}° rotated</span>` : ''}<span class="stat-pill">${icon('shield', 14)} sRGB</span></div>
-      <div class="export-grid">
-        <label class="field"><span>File format</span><select id="exp-format"><option value="jpeg">JPEG · universal</option><option value="png">PNG · lossless</option><option value="webp">WebP · compact</option></select></label>
-        <label class="field"><span>Quality</span><select id="exp-quality"><option value="92">92 · recommended</option><option value="97">97 · maximum</option><option value="85">85 · smaller file</option></select></label>
+  const presets = META?.export_presets || {};
+  const presetOptions = `<option value="custom">Custom</option>` + Object.values(presets).map(p => `<option value="${esc(p.id)}" title="${esc(p.description)}">${esc(p.name)}</option>`).join('');
+  const selectedPreset = ui.exportPreset && (ui.exportPreset === 'custom' || presets[ui.exportPreset]) ? ui.exportPreset : 'original';
+  const currentPreset = presets[selectedPreset] || presets.original || { format: 'jpeg', quality: 95 };
+  const alphaAvailable = !!state.alpha;
+  root.classList.remove('hidden'); root.dataset.kind = 'export';
+  root.setAttribute('aria-label', 'Export photo');
+  root.innerHTML = `<div class="modal-card wide export-modal"><div class="modal-head"><div><p class="panel-kicker">Frozen project state</p><h2>Export photo</h2><p>Output uses the current saved project state — layered original and history stay untouched. 8-bit sRGB pipeline.</p></div><button class="icon-btn" id="modal-close" type="button" aria-label="Close export">${icon('x', 18)}</button></div>
+    <div class="modal-body export-modal-body">
+      <div class="row"><span class="stat-pill">${icon('image', 14)} ${W} × ${H} px canvas</span>${tr.crop || tr.rotate || tr.flip_h || tr.flip_v ? '<span class="stat-pill">Transformed frame</span>' : ''}<span class="stat-pill">${icon('shield', 14)} 8-bit sRGB</span>${alphaAvailable ? '<span class="stat-pill">Alpha available</span>' : ''}</div>
+      <div class="export-grid three">
+        <label class="field"><span>Preset</span><select id="exp-preset">${presetOptions.replace(`value="${selectedPreset}"`, `value="${selectedPreset}" selected`)}</select></label>
+        <label class="field"><span>File format</span><select id="exp-format"><option value="jpeg" ${currentPreset.format === 'jpeg' ? 'selected' : ''}>JPEG · universal</option><option value="png" ${currentPreset.format === 'png' ? 'selected' : ''}>PNG · lossless</option><option value="webp" ${currentPreset.format === 'webp' ? 'selected' : ''}>WebP · compact</option></select></label>
+        <label class="field"><span>Quality</span><select id="exp-quality">${[60, 70, 75, 78, 80, 82, 85, 90, 92, 94, 95, 97, 98, 100].map(q => `<option value="${q}" ${q === (currentPreset.quality || 92) ? 'selected' : ''}>${q}</option>`).join('')}</select></label>
       </div>
-      <div class="modal-check">${icon('info', 16)}<span id="exp-note">JPEG at quality 92 keeps excellent detail and a small, shareable file. Use PNG when you need lossless output.</span></div>
+      <div class="export-grid four">
+        <label class="field"><span>Width px</span><input id="exp-width" type="number" min="16" max="20000" placeholder="auto"></label>
+        <label class="field"><span>Height px</span><input id="exp-height" type="number" min="16" max="20000" placeholder="auto"></label>
+        <label class="field"><span>Percent %</span><input id="exp-percent" type="number" min="5" max="800" step="1" placeholder="auto"></label>
+        <label class="field"><span>Resampling</span><select id="exp-resample"><option value="lanczos">Lanczos</option><option value="bicubic">Bicubic</option><option value="bilinear">Bilinear</option><option value="area">Area</option><option value="nearest">Nearest</option></select></label>
+      </div>
+      <div class="export-checks">
+        <label class="studio-check"><input id="exp-sharpen" type="checkbox"> Output sharpening (restrained)</label>
+        <label class="studio-check"><input id="exp-exif" type="checkbox" checked> Preserve EXIF</label>
+        <label class="studio-check"><input id="exp-iptc" type="checkbox" checked> Preserve IPTC</label>
+        <label class="studio-check"><input id="exp-xmp" type="checkbox" checked> Preserve XMP</label>
+        <label class="studio-check"><input id="exp-icc" type="checkbox" checked> Preserve ICC segment</label>
+      </div>
+      <div class="export-grid three">
+        <label class="field"><span>Alpha channel</span><select id="exp-alpha"><option value="auto">Auto (PNG/WebP keeps alpha)</option><option value="preserve">Preserve alpha</option><option value="flatten">Flatten to background</option></select></label>
+        <label class="field"><span>Flatten background</span><input id="exp-bg-color" type="color" value="#ffffff"></label>
+        <div class="field"><span>Estimated output</span><div id="exp-estimate" class="export-estimate">Calculating…</div></div>
+      </div>
+      <div class="modal-check">${icon('info', 16)}<span id="exp-note">Real alpha is kept for transparent projects in PNG/WebP; JPEG flattens over the chosen background colour. 16-bit/RAW/HDR output is not advertised because the pipeline is 8-bit sRGB.</span></div>
+      <details class="export-batch" open>
+        <summary>Batch export queue <span class="badge-soft">${(ui.exportQueue || []).length} queued</span></summary>
+        <div class="export-batch-body">
+          <div class="btn-row"><button class="btn soft sm" type="button" id="exp-add-batch">${icon('plus', 13)} Add current project to batch</button><button class="btn primary sm" type="button" id="exp-run-batch">Run batch</button><button class="btn quiet sm hidden" type="button" id="exp-cancel-batch">Cancel batch</button></div>
+          <div id="exp-batch-progress" class="batch-progress" role="status"></div>
+          <div id="exp-batch-list" class="batch-list"></div>
+          <div id="exp-batch-results" class="batch-results"></div>
+          <p class="history-offline-note">Each batch item renders its own frozen project document; batch jobs never change the active layer, selection or project history.</p>
+        </div>
+      </details>
     </div>
-    <div class="modal-foot"><button class="btn quiet" id="modal-cancel" type="button">Not yet</button><button class="btn primary" id="exp-download" type="button">${icon('download', 16)} Download photo</button></div></div>`;
-  root.classList.remove('hidden');
-  const close = () => { root.classList.add('hidden'); root.innerHTML = ''; };
+    <div class="modal-foot"><span class="about-foot-note">Export uses current saved state; finish pending edits first if needed.</span><button class="btn quiet" id="modal-cancel" type="button">Not yet</button><button class="btn primary" id="exp-download" type="button">${icon('download', 16)} Download photo</button></div></div>`;
+  const close = () => { closeModalRoot(); };
   $('#modal-close').onclick = close; $('#modal-cancel').onclick = close;
   root.onclick = (ev) => { if (ev.target === root) close(); };
-  $('#exp-format').onchange = (ev) => { const q = $('#exp-quality'); q.disabled = ev.target.value === 'png'; $('#exp-note').textContent = ev.target.value === 'png' ? 'PNG is lossless — ideal for archiving and further editing.' : ev.target.value === 'webp' ? 'WebP is compact and supports excellent colour; great for the web.' : 'JPEG at quality 92 keeps excellent detail and a small, shareable file. Use PNG when you need lossless output.'; };
+  const presetSel = $('#exp-preset');
+  // Ensure selected preset displayed reliably.
+  presetSel.value = selectedPreset;
+  presetSel.onchange = () => { ui.exportPreset = presetSel.value; applyExportPresetToForm(); };
+  document.getElementById('exp-format').onchange = (ev) => {
+    const q = document.getElementById('exp-quality'); if (q) q.disabled = ev.target.value === 'png';
+    scheduleExportEstimate(60);
+  };
+  ['exp-quality', 'exp-width', 'exp-height', 'exp-percent', 'exp-resample', 'exp-sharpen', 'exp-exif', 'exp-iptc', 'exp-xmp', 'exp-icc', 'exp-alpha', 'exp-bg-color'].forEach(id => {
+    const el = document.getElementById(id); if (el) el.addEventListener('input', () => scheduleExportEstimate(260));
+    if (el) el.addEventListener('change', () => scheduleExportEstimate(60));
+  });
+  $('#exp-add-batch').onclick = () => {
+    if (!state) return;
+    ui.exportQueue = ui.exportQueue || [];
+    ui.exportQueue.push({ project_id: state.id, name: state.name || state.id, options: exportOptionsFromForm() });
+    renderExportBatchUI();
+    toast('Added current project to batch queue.', 'info');
+  };
+  $('#exp-run-batch').onclick = () => runExportBatch(ui.exportQueue || []);
+  $('#exp-cancel-batch').onclick = async () => {
+    const jobId = ui.exportBatchJob?.job_id;
+    if (!jobId) return;
+    try { await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {} }); toast('Batch cancel requested.', 'info'); } catch (e) { toast(e.message, 'error'); }
+  };
   $('#exp-download').onclick = async () => {
-    const fmt = $('#exp-format').value, q = $('#exp-quality').value;
-    const url = `/api/projects/${pid()}/export?format=${encodeURIComponent(fmt)}&quality=${encodeURIComponent(q)}`;
+    const opts = exportOptionsFromForm();
+    const url = `/api/projects/${pid()}/export?${exportQueryString(opts)}`;
     try {
+      if (document.getElementById('exp-format').value === 'png') document.getElementById('exp-quality').disabled = true;
       const a = document.createElement('a'); a.href = url; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
-      toast('Export prepared — the download should appear in your browser.', 'success'); setStatus('Exporting full-resolution image…');
-      setCalmMessage('Exported. Your original and layered project remain safe here.');
+      toast('Export prepared - the download should appear in your browser.', 'success'); setStatus('Exporting full-resolution image.');
+      setCalmMessage('Exported. Your original, layered project and history remain safe here.');
       close();
     } catch (e) { toast('Export failed. Try PNG or a lower quality setting.', 'error'); }
   };
+  renderExportBatchUI();
+  updateExportEstimate();
 }
 
 /* ------------------------------------------------------------------ keyboard / events */
@@ -2878,6 +3731,59 @@ function toggleCompare() {
   setStatus(ui.compare ? 'Before / after split — drag the handle to compare' : 'Single view');
 }
 
+/* ------------------------------------------------------------------ workspace layout (collapsible panels, resizers) */
+const WS_LEFT_KEY = 'rg-left-width', WS_RIGHT_KEY = 'rg-right-width';
+function applyWorkspaceLayout() {
+  const app = document.getElementById('app'); if (!app) return;
+  const lc = localStorage.getItem('rg-left-collapsed') === '1';
+  const rc = localStorage.getItem('rg-right-collapsed') === '1';
+  app.classList.toggle('left-collapsed', lc); app.classList.toggle('right-collapsed', rc);
+  const lw = Number(localStorage.getItem(WS_LEFT_KEY)) || 336; const rw = Number(localStorage.getItem(WS_RIGHT_KEY)) || 292;
+  app.style.setProperty('--left-w', `${clamp(lw, 260, 520)}px`); app.style.setProperty('--right-w', `${clamp(rw, 250, 480)}px`);
+  const bl = document.getElementById('btn-toggle-left'), br = document.getElementById('btn-toggle-right');
+  if (bl) { bl.setAttribute('aria-pressed', String(!lc)); bl.title = lc ? 'Show tools panel' : 'Hide tools panel'; }
+  if (br) { br.setAttribute('aria-pressed', String(!rc)); br.title = rc ? 'Show inspector' : 'Hide inspector'; }
+  setTimeout(() => { fitSizeCanvases(); clampPan(stageMetrics(false)); drawAll(); }, 30);
+}
+function toggleWorkspacePanel(side) {
+  const key = side === 'left' ? 'rg-left-collapsed' : 'rg-right-collapsed';
+  localStorage.setItem(key, localStorage.getItem(key) === '1' ? '0' : '1');
+  applyWorkspaceLayout();
+}
+function wirePanelResizer(el, side) {
+  if (!el) return;
+  el.addEventListener('pointerdown', (ev) => {
+    ev.preventDefault();
+    const app = document.getElementById('app'); if (!app) return;
+    const key = side === 'left' ? WS_LEFT_KEY : WS_RIGHT_KEY;
+    el.setPointerCapture?.(ev.pointerId);
+    try { el.setPointerCapture?.(ev.pointerId); } catch (_) {}
+    const startX = ev.clientX, startW = side === 'left' ? (parseInt(getComputedStyle(app).getPropertyValue('--left-w')) || 336) : (parseInt(getComputedStyle(app).getPropertyValue('--right-w')) || 292);
+    const min = side === 'left' ? 260 : 250, max = side === 'left' ? 520 : 480;
+    const move = (e) => {
+      const dx = e.clientX - startX;
+      const next = clamp(side === 'left' ? startW + dx : startW - dx, min, max);
+      app.style.setProperty(side === 'left' ? '--left-w' : '--right-w', `${next}px`);
+    };
+    const up = (e) => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up);
+      const w = side === 'left' ? (parseInt(getComputedStyle(app).getPropertyValue('--left-w')) || startW) : (parseInt(getComputedStyle(app).getPropertyValue('--right-w')) || startW);
+      localStorage.setItem(key, String(Math.round(w)));
+      fitSizeCanvases(); clampPan(stageMetrics(false)); drawAll();
+    };
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
+  });
+  el.addEventListener('keydown', (ev) => {
+    if (!['ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
+    ev.preventDefault();
+    const key = side === 'left' ? WS_LEFT_KEY : WS_RIGHT_KEY;
+    const cur = Number(localStorage.getItem(key)) || (side === 'left' ? 336 : 292);
+    const delta = (ev.key === 'ArrowRight' ? 1 : -1) * (side === 'left' ? 1 : -1) * (ev.shiftKey ? 32 : 16);
+    const next = clamp(cur + delta, side === 'left' ? 260 : 250, side === 'left' ? 520 : 480);
+    localStorage.setItem(key, String(next)); applyWorkspaceLayout();
+  });
+}
+
 /* ------------------------------------------------------------------ boot */
 const ELEMENT_IDS = {
   leftPanel: 'left-panel', rightPanel: 'right-panel', stage: 'stage', emptyState: 'empty-state', canvasStack: 'canvas-stack',
@@ -2895,6 +3801,7 @@ const ELEMENT_IDS = {
   popRecent: 'pop-recent', popTheme: 'pop-theme', popHelp: 'pop-help', emptyRecents: 'empty-recents', emptyOpen: 'empty-open', emptyDemo: 'empty-demo',
   fileImport: 'file-import', fileSky: 'file-sky', fileRef: 'file-ref', fileOverlay: 'file-overlay',
   btnPalette: 'btn-palette', statusNative: 'status-native', palette: 'palette', paletteInput: 'palette-input', paletteList: 'palette-list', paletteIcon: 'palette-icon',
+  fileStudioBg: 'studio-bg-file', btnToggleLeft: 'btn-toggle-left', btnToggleRight: 'btn-toggle-right', leftResizer: 'left-resizer', rightResizer: 'right-resizer',
 };
 async function boot() {
   for (const [key, id] of Object.entries(ELEMENT_IDS)) els[key] = document.getElementById(id);
@@ -2913,7 +3820,7 @@ async function boot() {
   ui.reducedMotion = localStorage.getItem('rg-reduced-motion') === '1'; document.documentElement.dataset.reducedMotion = ui.reducedMotion ? 'true' : 'false';
 
   // top bar
-  els.brandHome.onclick = () => { if (state) openTab('adjust', { openDrawerOnMobile: false }); else els.emptyOpen?.focus(); };
+  els.brandHome.onclick = () => { if (state) openTab('adjust', { openDrawerOnMobile: false }); else { renderWelcomeChooser(true); els.emptyOpen?.focus(); } };
   els.btnImport.onclick = () => els.fileImport.click();
   if (els.btnAutoEnhance) els.btnAutoEnhance.onclick = () => { if (state) applyAutoEnhance({ prefs: autoAePrefs(), source: 'toolbar' }); else toast('Open a photo first, then use Auto Enhance.', 'info'); };
   els.emptyOpen.onclick = () => els.fileImport.click(); els.emptyDemo.onclick = createDemo;
@@ -2921,6 +3828,19 @@ async function boot() {
   els.fileSky.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) uploadSkyFile(f); };
   els.fileRef.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) uploadReferenceFile(f); };
   els.fileOverlay.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) uploadOverlayFile(f); };
+  if (els.fileStudioBg) els.fileStudioBg.onchange = (ev) => { const f = ev.target.files?.[0]; ev.target.value = ''; if (f) runStudioBackgroundUpload(f); };
+  els.fileImport.addEventListener('cancel', () => { ui.pendingFlow = null; });
+  applyWorkspaceLayout();
+  if (els.btnToggleLeft) els.btnToggleLeft.onclick = () => toggleWorkspacePanel('left');
+  if (els.btnToggleRight) els.btnToggleRight.onclick = () => toggleWorkspacePanel('right');
+  wirePanelResizer(els.leftResizer, 'left'); wirePanelResizer(els.rightResizer, 'right');
+  els.leftPanel.addEventListener('toggle', (ev) => {
+    const d = ev.target.closest?.('[data-studio-section]');
+    if (!d) return;
+    if (!ui.studioSections) ui.studioSections = { auto: true, background: true };
+    ui.studioSections[d.dataset.studioSection] = d.open;
+  }, true);
+  document.addEventListener('click', onUtilityClick);
   els.btnUndo.onclick = undo; els.btnRedo.onclick = redo;
   const holdStart = () => { if (!state) return; ui.beforeHold = true; ensureBefore(); drawAll(); };
   const holdEnd = () => { if (ui.beforeHold) { ui.beforeHold = false; drawAll(); } };
@@ -2942,7 +3862,7 @@ async function boot() {
   if (els.paletteInput) els.paletteInput.addEventListener('keydown', onPaletteKey);
   if (els.paletteList) els.paletteList.addEventListener('click', (ev) => { const b = ev.target.closest('[data-palette-index]'); if (b) runPaletteIndex(Number(b.dataset.paletteIndex)); });
   if (els.palette) els.palette.addEventListener('mousedown', (ev) => { if (ev.target === els.palette) closePalette(); });
-  els.popTheme.onclick = (ev) => { const t = ev.target.closest('[data-theme-id]'); if (t) applyTheme(t.dataset.themeId); };
+  els.popTheme.onclick = (ev) => { ev.stopPropagation(); const t = ev.target.closest('[data-theme-id]'); if (t) applyTheme(t.dataset.themeId); };
   els.popRecent.addEventListener('click', async (ev) => {
     const del = ev.target.closest('[data-del-recent]');
     if (del) {
@@ -2960,7 +3880,7 @@ async function boot() {
           els.statusRender.textContent = ''; els.statusSession.textContent = ''; els.calmMessage.textContent = 'Take your time. Nothing here is final until you export.';
           history.length = 0;
           if (location.hash) history.replaceState(null, '', location.pathname);
-          renderAll(); drawAll();
+          renderAll(); drawAll(); renderWelcomeChooser();
         }
         await refreshRecents(true); renderRecentPopover();
         toast('Project deleted from this device.', 'info');
@@ -3099,14 +4019,14 @@ async function boot() {
   // tiny test / debugging hooks
   window.RasterGator = { getState: () => state, getUi: () => ui, openProject, createDemo, createFromFile, openExportModal, api, flushSync, toast,
     applyAutoEnhance, removeAutoEnhance, openAutoAnalysisModal, toggleAePick, autoAePrefs, openHistoryModal, openSnapshotDialog,
-    restorePreviousRevisionCommand, getHistory: () => ui.historyData, getSnapshots: () => ui.historySnapshots };
+    restorePreviousRevisionCommand, getHistory: () => ui.historyData, getSnapshots: () => ui.historySnapshots, openModelsModal, loadModelsData, renderWelcomeChooser, runStudioBackground, runStudioProfile, toggleWorkspacePanel, applyPortal: null };
 
   await refreshRecents(true);
   renderAll();
   fitSizeCanvases(); drawPhoto();
   tick();
   const m = location.hash.match(/^#p\/([a-f0-9]{8,32})$/);
-  if (m) await openProject(m[1]); else if (!state) els.emptyState.classList.remove('hidden');
+  if (m) await openProject(m[1]); else if (!state) { els.emptyState.classList.remove('hidden'); renderWelcomeChooser(); }
   requestAnimationFrame(() => document.getElementById('app').classList.remove('booting'));
 }
 

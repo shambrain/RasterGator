@@ -200,10 +200,12 @@ def test_desktop_editing_flow(browser, server):
         sky = page.evaluate("() => window.RasterGator.getState().layers.slice(-1)[0]")
         assert sky["type"] == "sky" and sky["sky_asset"] == "builtin:golden_calm.jpg" and sky["mask"].startswith("sky_")
 
-        # six themes are available and switch the active palette
+        # ten themes (the original six + four v1.4 themes) are available and switch the active palette
         page.click("#btn-theme")
         page.wait_for_selector("#pop-theme:not(.hidden)")
-        assert page.locator("#pop-theme .theme-item").count() == 6
+        assert page.locator("#pop-theme .theme-item").count() == 10
+        for tid in ("crimson-studio", "old-master", "graphite-blue", "lagoon-calm"):
+            assert page.locator(f'#pop-theme .theme-item[data-theme-id="{tid}"]').count() == 1
         page.click('#pop-theme .theme-item[data-theme-id="blue-hour"]')
         assert page.evaluate("() => document.documentElement.dataset.theme") == "blue-hour"
         page.keyboard.press("Escape")
@@ -917,4 +919,281 @@ def test_persistent_history_snapshot_restore_undo_redo_and_backend_restart(brows
         assert not errors, errors
     finally:
         live.stop()
+        ctx.close()
+
+
+# =========================================================================== v1.4 AI Studio, themes, export, welcome & workspace
+
+def _v14_subject_file(tmp_path, name="subject_v14.png"):
+    import numpy as np
+    from PIL import Image
+    w, h = 384, 288
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = np.stack([180 - 25 * y / h, 165 + 15 * x / w, 80 + 10 * y / h], 2)
+    circ = ((x - w * 0.5) ** 2 + (y - h * 0.5) ** 2) < (min(w, h) * 0.30) ** 2
+    img[circ] = [235, 75, 45]
+    p = tmp_path / name
+    Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(p, "PNG")
+    return str(p)
+
+
+def test_v14_welcome_studio_models_export_and_workspace(browser, server, tmp_path):
+    ctx, page, errors = _new_page(browser, 1440, 900)
+    try:
+        page.goto(server, wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && !document.getElementById('app').classList.contains('booting')")
+        # First-launch task chooser appears inline and is compact; Skip persists across reloads.
+        assert page.locator("#welcome-chooser").is_visible()
+        assert page.locator("#welcome-chooser .welcome-task").count() == 7
+        wbox = page.locator("#welcome-chooser .welcome-card").bounding_box()
+        assert wbox["width"] <= 600 and wbox["height"] < 300
+        # existing primary actions stay clickable above the chooser
+        assert page.locator("#empty-demo").is_visible()
+        page.click("[data-welcome-skip]")
+        assert page.locator("#welcome-chooser").is_hidden()
+        page.reload(wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && !document.getElementById('app').classList.contains('booting')")
+        assert page.locator("#welcome-chooser").is_hidden()
+        # Preferences can reset and show it again.
+        page.click("#btn-prefs")
+        page.wait_for_selector("#pop-prefs:not(.hidden)")
+        assert page.locator("#pref-welcome").is_checked()
+        page.click("#pref-welcome-reset")
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#welcome-chooser:not(.hidden)")
+        assert page.locator("#welcome-chooser .welcome-task").count() == 7
+
+        # Pick the "Remove background" task: file chooser -> import -> Studio tab -> transparent cutout.
+        subject = _v14_subject_file(tmp_path)
+        with page.expect_file_chooser() as fc:
+            page.click('[data-welcome-task="background"]')
+        fc.value.set_files(subject)
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); const u = window.RasterGator.getUi(); return !!s && u.tab === 'studio' && !!s.alpha && s.background?.mode === 'transparent' && !u.pendingFlow; }", timeout=45000)
+        _wait_saved(page)
+        st = page.evaluate("() => { const s = window.RasterGator.getState(); return { pid: s.id, alpha: s.alpha, ai: s.ai, background: s.background, canvas: s.canvas }; }")
+        assert st["background"]["mode"] == "transparent" and st["alpha"]["mask"]
+        assert st["ai"]["last_restoration"]["operation"] == "background_remove"
+        assert page.locator("#welcome-chooser").is_hidden()
+        assert page.locator("#empty-state").is_hidden()
+        # Studio panel rendered with collapsible sections.
+        assert page.locator("#left-panel .studio-section").count() >= 9
+        assert page.locator('#left-panel .studio-section[data-studio-section="background"]').is_visible()
+        auto_summary = page.locator('[data-studio-section="auto"] > summary')
+        page.click('[data-studio-section="auto"] > summary')  # toggle closed
+        page.wait_for_function("() => !document.querySelector('[data-studio-section=\"auto\"]').open")
+        page.click('[data-studio-section="auto"] > summary')
+        page.wait_for_function("() => document.querySelector('[data-studio-section=\"auto\"]').open")
+        assert page.locator("#studio-profile").input_value() == "natural_correction"
+
+        # Auto Enhance v2: analyse -> choose plan -> preview modal -> apply as one revision.
+        page.click('[data-action="studio-analyze"]')
+        page.wait_for_selector("#studio-ops .studio-op")
+        assert page.locator("#studio-ops .studio-op").count() == 1
+        assert "Calibrated exposure & colour correction" in page.locator("#studio-ops").inner_text()
+        page.click('[data-action="studio-preview"]')
+        page.wait_for_selector("#modal-root:not(.hidden) .preview-modal img")
+        assert "/studio/auto-enhance/preview" in page.locator(".preview-modal img").get_attribute("src") or page.locator(".preview-modal img").get_attribute("src").startswith("blob:")
+        page.click('.preview-modal .modal-foot [data-action="preview-close"]')
+        page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
+        head_before = page.evaluate("() => window.RasterGator.getState()._history.head_revision_id")
+        page.click('[data-action="studio-apply"]')
+        page.wait_for_function("() => window.RasterGator.getState().studio_last_plan?.profile === 'natural_correction'")
+        _wait_saved(page)
+        assert page.evaluate("() => window.RasterGator.getState()._history.head_revision_id") != head_before
+        assert page.evaluate("() => window.RasterGator.getState().layers.some(l => l.id === 'auto_enhance')")
+
+        # Object & text cleanup section: remove an explicit boxed region.
+        page.click('[data-studio-section="cleanup"] > summary')
+        page.fill("#studio-box-x", "0.42")
+        page.fill("#studio-box-y", "0.38")
+        page.fill("#studio-box-w", "0.16")
+        page.fill("#studio-box-h", "0.2")
+        page.click('[data-action="studio-remove-box"]')
+        page.wait_for_function("() => window.RasterGator.getState().ai?.last_restoration?.operation === 'object_remove'")
+        _wait_saved(page)
+        last_ai = page.evaluate("() => window.RasterGator.getState().ai.last_restoration")
+        assert last_ai["method"] == "opencv_telea_fallback" and last_ai["synthesized"] is False
+
+        # Heal/clone mode buttons arm the retouch brush without mutating pixels yet.
+        page.click('[data-studio-section="heal"] > summary')
+        page.click('[data-action="studio-heal-mode"][data-mode="heal"]')
+        assert page.evaluate("() => ({ mode: window.RasterGator.getUi().healCloneMode, tool: window.RasterGator.getUi().tool })") == {"mode": "heal", "tool": "retouch"}
+        # Upscale preview is non-destructive (modal only).
+        page.click('[data-studio-section="upscale"] > summary')
+        head_before = page.evaluate("() => window.RasterGator.getState()._history.head_revision_id")
+        canvas_before = page.evaluate("() => window.RasterGator.getState().canvas")
+        page.click('[data-action="studio-upscale-preview"]')
+        page.wait_for_selector("#modal-root:not(.hidden) .preview-modal img")
+        page.wait_for_function("() => { const i = document.querySelector('.preview-modal img'); return i && i.complete && i.naturalWidth > i.naturalHeight; }")
+        page.click('.preview-modal .modal-foot [data-action="preview-close"]')
+        page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
+        assert page.evaluate("() => window.RasterGator.getState().canvas") == canvas_before
+        assert page.evaluate("() => window.RasterGator.getState()._history.head_revision_id") == head_before
+
+        # Model Manager opens on demand, lists curated statuses and never starts downloads itself.
+        page.click('[data-studio-section="models"] > summary')
+        page.click('[data-action="models-open"]')
+        page.wait_for_selector("#modal-root:not(.hidden) .models-modal .model-row")
+        assert page.locator(".models-modal .model-row").count() >= 10
+        assert page.locator('.models-modal .model-row[data-model-row="migan_inpaint"] [data-action="model-install"]').count() == 1
+        assert page.locator('.models-modal .model-row[data-model-row="birefnet_lite"] [data-action="model-install"]').count() == 1
+        assert page.locator('.models-modal .model-row[data-model-row="codeformer"] [data-action="model-install"]').count() == 0
+        assert "restricted" in page.locator('.models-modal .model-row[data-model-row="codeformer"]').inner_text().lower()
+        assert "onnx runtime" in page.locator(".models-modal .model-runtime").inner_text().lower()
+        page.click('.models-modal .modal-foot [data-action="models-close"]')
+        page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
+
+        # Collapsible workspace panels + keyboard-adjustable resizer persist choices.
+        page.click("#btn-toggle-left")
+        assert page.evaluate("() => document.getElementById('app').classList.contains('left-collapsed')")
+        assert page.locator("#left-panel").is_hidden()
+        page.click("#btn-toggle-left")
+        assert page.locator("#left-panel").is_visible()
+        page.click("#btn-toggle-right")
+        assert page.locator("#right-panel").is_hidden()
+        page.click("#btn-toggle-right")
+        assert page.locator("#right-panel").is_visible()
+        before_w = page.evaluate("() => parseInt(getComputedStyle(document.getElementById('app')).getPropertyValue('--left-w')) || 336")
+        page.focus("#left-resizer")
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("ArrowRight")
+        after_w = page.evaluate("() => parseInt(getComputedStyle(document.getElementById('app')).getPropertyValue('--left-w')) || 336")
+        assert after_w == before_w + 32
+        assert page.evaluate("() => localStorage.getItem('rg-left-width')") == str(after_w)
+
+        # Expanded export modal: presets, live estimate, resize, metadata toggles and batch queue.
+        page.click("#btn-export")
+        page.wait_for_selector("#modal-root:not(.hidden) .export-modal")
+        assert page.locator("#exp-preset option").count() == 8
+        page.select_option("#exp-preset", "web_social")
+        page.wait_for_function("() => { const e = document.getElementById('exp-estimate'); return e && /\\d+ × \\d+ px/.test(e.textContent) && !/Estimating|Calculating/.test(e.textContent); }")
+        assert page.locator("#exp-format").input_value() == "jpeg" and page.locator("#exp-quality").input_value() == "82"
+        page.fill("#exp-width", "240")
+        page.wait_for_function("() => document.getElementById('exp-estimate').textContent.includes('240 ×')")
+        assert page.locator("#exp-exif").is_checked() and page.locator("#exp-iptc").is_checked() and page.locator("#exp-xmp").is_checked() and page.locator("#exp-icc").is_checked()
+        page.uncheck("#exp-exif")
+        page.click("#exp-add-batch")
+        assert page.locator("#exp-batch-list .batch-row").count() == 1
+        page.click("#exp-run-batch")
+        page.wait_for_selector("#exp-batch-results .batch-result.ok a", timeout=30000)
+        href = page.locator("#exp-batch-results .batch-result.ok a").first.get_attribute("href")
+        assert href.startswith("/api/exports/") and href.endswith(".jpg")
+        fetched = page.evaluate("(u) => fetch(u).then(async r => ({ status: r.status, ct: r.headers.get('content-type'), n: (await r.arrayBuffer()).byteLength }))", href)
+        assert fetched["status"] == 200 and fetched["ct"] == "image/jpeg" and fetched["n"] > 200
+        page.click("#modal-cancel")
+        page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
+        assert not errors, errors
+    finally:
+        ctx.close()
+
+
+def test_v14_template_flow_and_new_themes_persist(browser, server, tmp_path):
+    ctx, page, errors = _new_page(browser, 1280, 860)
+    try:
+        page.goto(server, wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && !document.getElementById('app').classList.contains('booting')")
+        assert page.locator("#welcome-chooser").is_visible()
+        # Choosing a template triggers the chooser, imports the photo and opens the matching Studio profile.
+        subject = _v14_subject_file(tmp_path, "template_subject.png")
+        with page.expect_file_chooser() as fc:
+            page.select_option("#welcome-template", "old_photo")
+        fc.value.set_files(subject)
+        page.wait_for_function("() => { const s = window.RasterGator.getState(); const u = window.RasterGator.getUi(); return !!s && u.tab === 'studio' && u.studioProfile === 'old_photo_repair' && !u.pendingFlow; }", timeout=45000)
+        _wait_saved(page)
+        assert page.locator("#studio-profile").input_value() == "old_photo_repair"
+        assert "Old Photo Repair" in page.locator("#studio-profile option:checked").inner_text()
+        assert "AI Studio" in page.locator(".panel-title").inner_text()
+        # Old Photo Repair plan surfaces opt-in face stage as unavailable when no face is detected, and other stages available.
+        page.click('[data-action="studio-analyze"]')
+        page.wait_for_selector("#studio-ops .studio-op")
+        ops = page.locator("#studio-ops .studio-op")
+        assert ops.count() == 3
+        assert ops.nth(0).locator("input").is_checked() and ops.nth(1).locator("input").is_checked()
+        assert ops.nth(2).locator("input").is_disabled()
+
+        # Four new themes apply, are selectable and persist after reload.
+        page.click("#btn-theme")
+        page.wait_for_selector("#pop-theme:not(.hidden)")
+        assert page.locator("#pop-theme .theme-item").count() == 10
+        expected_bg = [("crimson-studio", "#0F1115"), ("old-master", "#F1E7D6"), ("lagoon-calm", "#E9F7F6"), ("graphite-blue", "#0F1318")]
+        for tid, bg in expected_bg:
+            page.click(f'#pop-theme .theme-item[data-theme-id="{tid}"]')
+            assert page.evaluate("() => document.documentElement.dataset.theme") == tid
+            assert page.evaluate("() => localStorage.getItem('rg-theme')") == tid
+            assert page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim().toUpperCase()") == bg
+            assert page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--surface').trim().length > 0")
+        page.keyboard.press("Escape")
+        # New theme tokens are actually applied to rendered surfaces (no stale default day colours).
+        surface = page.evaluate("() => getComputedStyle(document.querySelector('.left-panel')).backgroundColor")
+        assert surface and surface != "rgb(255, 255, 255)"
+        page.reload(wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && window.RasterGator.getState() && document.getElementById('app').classList.contains('drawer-open')")
+        assert page.evaluate("() => document.documentElement.dataset.theme") == "graphite-blue"
+        assert page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim().toUpperCase()") == "#0F1318"
+        # restores default theme for later tests sharing the browser? contexts are isolated, but keep tidy.
+        page.evaluate("() => { localStorage.setItem('rg-theme', 'rastergator'); }")
+        assert not errors, errors
+    finally:
+        ctx.close()
+
+
+def test_v14_mobile_studio_export_and_model_sheets(browser, server):
+    ctx, page, errors = _new_page(browser, 390, 844, mobile=True, scale=2)
+    try:
+        page.goto(server, wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && !document.getElementById('app').classList.contains('booting')")
+        assert page.evaluate("() => window.innerWidth") <= 391
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+        # First-launch chooser is compact on a phone and does not cause horizontal overflow.
+        assert page.locator("#welcome-chooser").is_visible()
+        wb = page.locator("#welcome-chooser .welcome-card").bounding_box()
+        assert wb["x"] >= 0 and wb["x"] + wb["width"] <= 391
+        page.locator("#welcome-chooser [data-welcome-skip]").tap()
+        page.tap("#empty-demo")
+        page.wait_for_function("() => window.RasterGator && window.RasterGator.getState() && window.RasterGator.getUi().previewBitmap")
+        page.wait_for_timeout(400)
+        assert page.evaluate("() => window.innerWidth") <= 391
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+        assert page.locator("#left-panel").is_hidden()
+
+        # Studio rail tab opens the tools drawer without overflowing the phone viewport.
+        page.locator('.rail-btn[data-tab="studio"]').tap()
+        page.wait_for_function("() => document.getElementById('app').classList.contains('drawer-open')")
+        page.wait_for_timeout(350)
+        assert page.locator("#left-panel").is_visible()
+        assert page.locator("#left-panel .studio-section").count() >= 9
+        assert page.evaluate("() => { const r = document.getElementById('left-panel').getBoundingClientRect(); return r.left >= 0 && r.right <= window.innerWidth + 1 && r.bottom <= window.innerHeight + 1; }")
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+        # Studio sections remain tappable/expandable in the drawer.
+        page.locator('[data-studio-section="background"] > summary').tap()
+        page.wait_for_timeout(120)
+        # Closing drawer by tapping the visible photo strip.
+        page.mouse.click(376, 320)
+        page.wait_for_timeout(350)
+        assert page.evaluate("() => document.getElementById('app').classList.contains('drawer-open')") is False
+
+        # Export modal fits the viewport on mobile.
+        page.tap("#btn-export")
+        page.wait_for_selector("#modal-root:not(.hidden) .export-modal")
+        eb = page.locator(".export-modal").bounding_box()
+        assert eb["x"] >= -1 and eb["x"] + eb["width"] <= 391 and eb["y"] >= -1 and eb["y"] + eb["height"] <= 845
+        page.tap("#modal-cancel")
+        page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
+
+        # Command palette opens Model Manager; the sheet fits the viewport and can be scrolled.
+        page.tap("#btn-palette")
+        page.wait_for_selector("#palette:not(.hidden)")
+        page.locator("#palette-input").fill("model manager")
+        page.wait_for_timeout(160)
+        assert "Model Manager" in page.locator(".palette-item").first.inner_text()
+        page.locator(".palette-item").first.tap()
+        page.wait_for_selector("#modal-root:not(.hidden) .models-modal .model-row")
+        mb = page.locator(".models-modal").bounding_box()
+        assert mb["x"] >= -1 and mb["x"] + mb["width"] <= 391 and mb["y"] >= -1 and mb["y"] + mb["height"] <= 845
+        assert page.locator(".models-modal .model-row").count() >= 10
+        page.locator('.models-modal .modal-foot [data-action="models-close"]').tap()
+        page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+        assert not errors, errors
+    finally:
         ctx.close()
