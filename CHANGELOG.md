@@ -8,7 +8,7 @@ Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](do
 
 ### Added
 
-- **Developer credit:** added the cropped, optimized Deveg logo (`rastergator/static/img/deveg-logo.png`) to the welcome screen, the in-app Shortcuts & about popover ("Created by Deveg") and the README credits section.
+- **Developer credit & About dialog:** added light/dark-transparent Deveg logo assets (`deveg-logo.png`, `deveg-logo-light.png`) and placed the credit in a dedicated **About RasterGator & credits** modal reached from Help or the command palette. Removed promotional credit from onboarding and the top of Help so branding stays secondary to editing tasks; README credits use a theme-aware logo.
 
 ## [1.3.0] - 2026-12-19
 

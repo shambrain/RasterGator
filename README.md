@@ -338,7 +338,10 @@ Built with Python, FastAPI, OpenCV, NumPy, Pillow and Pydantic. Native kernels u
 
 ## Created by Deveg
 
-<p><img src="rastergator/static/img/deveg-logo.png" alt="Deveg" width="190"></p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="rastergator/static/img/deveg-logo-light.png">
+  <img src="rastergator/static/img/deveg-logo.png" alt="Deveg" width="190">
+</picture>
 
 RasterGator is designed and developed by **Deveg**.
 
