@@ -205,3 +205,25 @@ Sources and discussion links are recorded in docs/RESEARCH.md.
 7. Golden-image review, native parity, performance profiling and documentation.
 
 The release gate is not “the Auto button exists”. It is that the button reliably produces a natural, editable, technically defensible starting image across difficult scenes without sacrificing the original photograph.
+
+## Auto Enhance v2 profiles (v1.4)
+
+v1.4 keeps the v1.2 Auto Enhance contract above intact (`/enhance/analyze|apply|wb-pick`, `DELETE /enhance`, `auto_enhance` layer index 1, `auto_enhance.engine_version = 1.0.0`, texture preservation locked on) and adds an explicit profile workflow under the Studio tab. Profiles never replace the legacy endpoints and never auto-stack hidden restoration stages.
+
+| Profile id | Default stages | Notes |
+|---|---|---|
+| `natural_correction` | correction | Conservative v1.2 calibrated tonal/colour correction only. Never runs face detail, denoise, background removal or upscaling. |
+| `photo_restore` | correction + denoise | Denoise strength is suggested from the measured noise estimate; deterministic NLM fallback is used until a verified FFDNet artifact exists. |
+| `portrait_restore` | correction + opt-in face detail | Face detail is enabled only when a face is detected; uses local contrast/sharpening inside the face mask (no generative face model installed). |
+| `low_light_recovery` | correction + denoise | Planner allows `preserve_mood` to be turned off for low-light rescue; texture preservation still cannot be disabled. |
+| `old_photo_repair` | correction + denoise + opt-in face detail | For scans/prints; face stage disabled honestly when no face is detected. |
+| `product_cutout` | correction + background removal | Transparent background by default; BiRefNet Lite when explicitly installed, otherwise GrabCut fallback with recorded provenance. |
+| `illustration_upscale` | correction + 2× upscale | Deterministic Lanczos + restrained detail pass; updates canvas dimensions and export size. |
+
+API:
+
+- `POST /api/projects/{pid}/studio/auto-enhance/analyze` — returns profile, preferences, diagnosis and stage list (`available`, `enabled`, `reason`, `method`, `strength`). Read-only; accepts optional `operations` to preselect a subset.
+- `POST /api/projects/{pid}/studio/auto-enhance/preview` — returns a proxy-resolution PNG using the selected stages; never writes assets, masks, project state or history. `operations` can disable optional stages.
+- `POST /api/projects/{pid}/studio/auto-enhance/apply` — applies the selected stages to a copy of the document and commits one history revision with the expected-head precondition. Response includes `profile`, `profile_name`, `applied` (actual stage/method/model id per stage), `plan` and persistence metadata. `changed:false` when there is nothing to apply.
+
+Stage honesty and provenance: each applied stage records its actual implementation (`auto_enhance_v2`, `opencv_nlmeans_fallback`, `local_face_detail_fallback`, `opencv_grabcut_fallback` or `birefnet_lite_onnx`, `classic_lanczos_sharpen_fallback`), `synthesized` false/true, model SHA-256 where applicable and any fallback reason. `project.auto_enhance.profile` / `restoration_operations` and `project.studio_last_plan` retain this provenance and are captured by persistent history. Restoring a pre-v1.4 revision removes these fields together with any alpha/background/depth state that did not exist yet.

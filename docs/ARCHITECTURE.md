@@ -1,6 +1,6 @@
 # RasterGator architecture
 
-RasterGator is a local-first, non-destructive photo editor. The frontend is a small, dependency-free single-page app; the backend is a FastAPI service that owns project files, image processing and rendering. There is no database, no build step, no CDN, no telemetry and no network call outside `127.0.0.1`.
+RasterGator is a local-first, non-destructive photo editor. The frontend is a small, dependency-free single-page app; the backend is a FastAPI service that owns project files, image processing and rendering. There is no database, no build step, no CDN and no telemetry. All runtime traffic is local except explicit, opt-in model downloads from pinned HTTPS URLs (v1.4).
 
 ```
 ┌────────────────────────────────────────────┐
@@ -480,3 +480,33 @@ Known limitations:
 
 - `static/assets/models/yolov8n.onnx` — Ultralytics YOLOv8n model weights (AGPL-3.0; see `THIRD_PARTY_NOTICES.md`). Used only for on-device inference.
 - Demo valley, sky plates and the app icon are part of this repository; sky and demo images are procedurally generated (`scripts/`). The icon (`rastergator.png`) is the project's own asset.
+
+## v1.4 architecture additions (AI Restoration Studio, model runtime, exports)
+
+The v1.2/v1.3 architecture remains the foundation: FastAPI owns local files and pixel math, the SPA renders previews and interactions, and every project mutation is committed through `HistoryManager` with expected-head protection. v1.4 adds the following modules and flows.
+
+| Module | Responsibility |
+|---|---|
+| `rastergator/model_manifest.json` | Versioned list of model metadata (id, task, pinned HTTPS URL, revision, filename, byte size, SHA-256, code/weights licences, notices, installable flag). Ships with the package; nothing is bundled except metadata. |
+| `rastergator/model_registry.py` | `ModelManager`: status verification with cached SHA-256 checks, HTTPS-only URL policy (loopback HTTP requires explicit test env flag), streaming staging install with cancellation, size/SHA-256 validation, atomic activation, verify, disable/enable, remove, storage usage. |
+| `rastergator/jobs.py` | `JobManager`: bounded worker pool, optional GPU semaphore, progress messages, cancel events, timings and status retention. Used by model installs and batch exports. |
+| `rastergator/model_runtime.py` | Optional ONNX Runtime adapter (imported lazily/tolerantly): provider preference DirectML → CUDA → CPU, session LRU cache, unload, MI-GAN (`inpaint_migan`) and BiRefNet Lite (`segment_birefnet`) pre/post-processing, CPU retry. BiRefNet on DirectML uses `ORT_DISABLE_ALL` (unfused DML kernels) to avoid fused-graph OOM. |
+| `rastergator/studio_service.py` | Auto Enhance v2 profiles + restoration/pixel algorithms on immutable assets/masks: background matte/background specs, object/text cleanup, heal/clone, denoise, upscale, local face detail, depth proxy + lens blur, MSER text candidates. Returns copied documents; routes commit via `history.commit_state`. |
+| `rastergator/export_service.py` | Export option resolution, presets, target-size calculation, premultiplied-alpha resizing, restrained sharpening, JPEG/PNG/WebP encoding with per-kind metadata re-embedding (EXIF orientation normalised), batch worker over frozen documents. |
+| `rastergator/engine/pipeline.py` | Added `render_document_alpha`, `render_document_rgba` and `flatten_rgba` helpers for solid/gradient/image backgrounds; existing RGB rendering unchanged. |
+| `rastergator/store.py` | Extracts source JPEG APP metadata segments (EXIF/XMP/IPTC/ICC) or Pillow EXIF for PNG/etc, normalises EXIF Orientation to 1, stores them per project for export. |
+| `rastergator/history.py` | Editable state extended with `canvas`, `alpha`, `background`, `depth`, `studio_last_plan`, `ai`; dependency scan includes alpha/depth masks, background image assets and layer/base assets; restores drop fields absent in the target revision. |
+
+### Flows
+
+- **Model install:** explicit UI action → `POST /api/models/{id}/install` → `JobManager` worker → `ModelManager.install` streams HTTPS into `.staging`, validates byte size + SHA-256, activates `data/models/<id>/<filename>` and `installed.json`. Nothing is downloaded or loaded at app boot. Cancel sets the job event; the partial file is deleted.
+- **Studio operation:** UI previews via non-mutating endpoints; Apply copies the document, writes new immutable asset/mask files, updates `alpha`/`background`/`depth`/`ai`/`auto_enhance` as appropriate, then commits one history revision (`expected_head_revision_id` header) and clears the render cache.
+- **Alpha render/export:** `/render` returns RGBA PNG/WebP when an alpha project uses a transparent background; otherwise it flattens over the project/image background (or white for previews). Export resolves presets/options, renders the frozen document to RGBA/RGB, resizes with premultiplied alpha, sharpens if requested, encodes, and re-embeds allowed metadata segments for JPEG (EXIF fallback for PNG/WebP).
+- **Batch export:** `POST /api/export/batch` captures each project's frozen document synchronously (validating project ids), submits a `JobManager` batch job writing files under `data/exports/batch_<id>/`, returns `202` with `job_id` and `batch_id`; downloads use `/api/exports/{batch_id}/{file}` with strict filename/ID validation and no path traversal. UI polls job progress, supports cancel, result links and retry of failed items; jobs are session-scoped.
+
+### Compatibility and safety rules
+
+- No startup model downloads or inference; ONNX Runtime may be absent and classic fallbacks remain complete.
+- Every neural request checks installed + enabled status; explicit neural requests fail 409/503 rather than silently substituting; `auto` mode records `fallback_reason` and `synthesized: false` when a model is unavailable or inference fails.
+- Original source assets are never modified; exports use the current saved project state; batch items use frozen copies; restoring old revisions does not leave stale `ai`/`studio_last_plan`/alpha/background/depth metadata.
+- Only metadata manifest entries are bundled; large optional model weights are never redistributed in the repository or package.
