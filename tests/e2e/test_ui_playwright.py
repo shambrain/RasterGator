@@ -118,9 +118,17 @@ def test_desktop_editing_flow(browser, server):
     ctx, page, errors = _new_page(browser, 1440, 900)
     try:
         page.goto(server, wait_until="networkidle")
+        page.wait_for_function("() => window.RasterGator && window.RasterGator.getState() === null")
+        assert page.locator(".empty-credit .deveg-logo").is_visible()
+        assert page.locator(".empty-credit .deveg-logo").evaluate("img => img.complete && img.naturalWidth > 0")
         page.click("#empty-demo")
         page.wait_for_function("() => window.RasterGator && window.RasterGator.getState() && window.RasterGator.getUi().previewBitmap")
         _wait_saved(page)
+        page.click("#btn-help")
+        page.wait_for_selector("#pop-help:not(.hidden) .deveg-logo")
+        assert "Deveg" in page.locator("#pop-help").inner_text()
+        assert page.locator("#pop-help .deveg-logo").evaluate("img => img.complete && img.naturalWidth > 0")
+        page.keyboard.press("Escape")
         st = page.evaluate("() => { const s = window.RasterGator.getState(); return { id: s.id, canvas: s.canvas, layers: s.layers.length }; }")
         assert st["canvas"] == {"width": 1600, "height": 1067} and st["layers"] == 1
         pid = st["id"]

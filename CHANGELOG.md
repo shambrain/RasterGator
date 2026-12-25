@@ -6,6 +6,10 @@ All notable changes to RasterGator are documented here. The format follows [Keep
 
 Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](docs/PROGRESS.md#roadmap). Nothing is merged to `main` without passing the fallback + native test jobs on Windows and Linux.
 
+### Added
+
+- **Developer credit:** added the cropped, optimized Deveg logo (`rastergator/static/img/deveg-logo.png`) to the welcome screen, the in-app Shortcuts & about popover ("Created by Deveg") and the README credits section.
+
 ## [1.3.0] - 2026-12-19
 
 **Theme: persistent revision history, named snapshots and project recovery (issue #3).**

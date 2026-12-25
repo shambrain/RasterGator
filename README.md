@@ -336,6 +336,12 @@ The interface, palette system, Focus mode and calm interactions are grounded in 
 
 Built with Python, FastAPI, OpenCV, NumPy, Pillow and Pydantic. Native kernels use C++17 + pybind11, built with Visual Studio / CMake. No frontend framework, bundler or external runtime assets.
 
+## Created by Deveg
+
+<p><img src="rastergator/static/img/deveg-logo.png" alt="Deveg" width="190"></p>
+
+RasterGator is designed and developed by **Deveg**.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Third-party components, including the bundled YOLOv8n ONNX model (Ultralytics, AGPL-3.0), are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -2530,6 +2530,10 @@ function buildThemePopover() {
 }
 function buildHelpPopover() {
   els.popHelp.innerHTML = `<div class="pop-title"><h3>RasterGator ${esc(META.version)}</h3><span>${META.local_first ? 'local · private' : ''}</span></div>
+    <div class="help-credit" aria-label="Created by Deveg">
+      <div class="help-credit-copy"><h4>Created by</h4><p>Designed &amp; developed by Deveg.</p></div>
+      <span class="deveg-logo-plate"><img class="deveg-logo" src="/static/img/deveg-logo.png" alt="Deveg" width="112" height="35" decoding="async"></span>
+    </div>
     <div class="help-section"><h4>Shortcuts</h4>${META.shortcuts.map(s => `<div class="help-row"><kbd>${esc(s.keys)}</kbd><span>${esc(s.action)}</span></div>`).join('')}</div>
     <div class="help-section"><h4>What is real under the hood</h4>
       <div class="help-row"><span>Layers &amp; masks</span><span>non-destructive NumPy / OpenCV</span></div>
@@ -2540,7 +2544,8 @@ function buildHelpPopover() {
       <div class="help-row"><span>Retouch</span><span>OpenCV inpainting on a safe copy</span></div>
       <div class="help-row"><span>Privacy</span><span>no uploads, no accounts, no telemetry</span></div>
     </div>
-    <div class="help-section"><h4>Calm by design</h4><p style="margin:0;font-size:11.8px;line-height:1.55;color:var(--muted)">One clear next step, forgiving undo, quiet autosave, restrained colour and reduced-motion support keep cognitive load low — especially when you are working against a clock.</p></div>`;
+    <div class="help-section"><h4>Calm by design</h4><p style="margin:0;font-size:11.8px;line-height:1.55;color:var(--muted)">One clear next step, forgiving undo, quiet autosave, restrained colour and reduced-motion support keep cognitive load low - especially when you are working against a clock.</p></div>
+`;
 }
 function nativeSummary() {
   const n = META?.native || {};

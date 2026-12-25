@@ -935,3 +935,30 @@ html[data-reduced-motion="true"] .ae-top-btn.busy .ic { animation: none; }
   .history-modal .modal-foot { flex-wrap: wrap; }
   .snapshot-actions .btn { flex: 1 1 44%; }
 }
+
+/* Developer credit (logo kept on a neutral plate so brand colours stay legible in every theme) */
+.deveg-logo-plate {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  padding: 5px 9px; border-radius: 10px; background: #F4F7FE;
+  border: 1px solid rgba(15, 40, 96, .10); box-shadow: 0 1px 2px rgba(15, 40, 96, .07);
+}
+.deveg-logo { display: block; height: 22px; width: auto; max-width: 100%; object-fit: contain; }
+.empty-credit {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  margin-top: 15px; font-size: 10.8px; color: var(--faint); letter-spacing: .02em;
+}
+.empty-credit .deveg-logo-plate { padding: 4px 7px; border-radius: 8px; }
+.empty-credit .deveg-logo { height: 18px; }
+.help-credit {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin: 0 4px 8px; padding: 3px 4px 10px; border-bottom: 1px solid var(--line);
+}
+.help-credit-copy { min-width: 0; }
+.help-credit-copy h4 { margin: 0 0 3px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.help-credit-copy p { margin: 0; font-size: 12px; color: var(--text-soft); line-height: 1.4; }
+.help-credit .deveg-logo { height: 24px; }
+@media (max-width: 420px) {
+  .help-credit { gap: 8px; }
+  .help-credit .deveg-logo-plate { padding: 4px 7px; }
+  .help-credit .deveg-logo { height: 21px; }
+}
