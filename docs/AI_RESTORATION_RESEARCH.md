@@ -466,3 +466,64 @@ Keep RAW, 16-bit/float, ICC/wide-gamut, HDR, advanced XMP interoperability, lens
 ---
 
 This research supports product decisions; it does not replace inspecting the current code, validating each exact model artefact/licence, benchmarking real hardware or testing real user workflows.
+
+## 13. v1.4 implementation record (as built)
+
+_Implemented on `feat/v1.4-ai-restoration-studio` (stacked on the `research/v1.4-ai-restoration-roadmap` branch); verification counts and local hardware measurements are recorded below and in [PROGRESS.md](PROGRESS.md)._
+
+### 13.1 What shipped
+
+| Workstream | Status | Implementation evidence |
+|---|---|---|
+| Auto Enhance v2 | **Implemented** | `rastergator/studio_service.py` (`PROFILES`, `plan_profile`, `preview_profile`, `apply_profile`), `/studio/auto-enhance/{analyze,preview,apply}`, Studio panel section. Seven profiles; Natural Correction preserves the v1.2 calibrated correction only. Legacy `/enhance/*` API, `auto_enhance` layer and `docs/AUTO_ENHANCE_SPEC.md` contract remain compatible. |
+| Model registry, manager, runtime, jobs | **Implemented** | `rastergator/model_manifest.json`, `model_registry.py`, `model_runtime.py`, `jobs.py`; `/api/models*`, `/api/jobs*`; Model Manager modal. HTTPS pinned downloads, staging, size + SHA-256 verification, atomic activation, cancel/retry/verify/disable/remove/unload, LRU sessions, DirectML → CUDA → CPU preference with CPU retry. Nothing loads at startup. |
+| Background cutout/transparency | **Implemented (classic + BiRefNet Lite)** | `studio_service.segment_alpha_bgr` / `remove_background`; GrabCut fallback; BiRefNet Lite ONNX when explicitly installed; transparent/solid/gradient/uploaded-image backgrounds with scale/offset; `alpha` mask + `background` in project; RGBA PNG/WebP render/export and flattening for JPEG. |
+| Object removal | **Implemented (classic + MI-GAN)** | `remove_object`; explicit boxes/strokes/`mask_id`; Telea fallback or MI-GAN when installed; output composited only inside the selection (outside pixels byte-exact); new immutable asset + history revision. `detect_text_candidates` provides MSER text regions for review before cleanup. |
+| Denoise / upscale | **Implemented as labelled classic fallbacks; neural adapters deferred** | Non-local means denoise and Lanczos + restrained unsharp upscale (updates canvas/export dimensions and is history-restorable). FFDNet and Real-ESRGAN entries remain non-installable with honest reasons. |
+| Face restoration / depth effects | **Implemented as honest local fallbacks; neural adapters deferred** | Local face detail only inside detected faces (no identity/feature synthesis); disabled with an explicit note when no face is detected. Approximate relative depth proxy mask + depth-aware blur. GFPGAN/CodeFormer/MediaPipe depth entries remain non-installable. |
+| Heal/Clone pixel tools | **Implemented** | Telea heal and clone-stamp brushes on immutable assets with outside-mask preservation; Standard retouch remains for compatibility. |
+| Onboarding / templates | **Implemented** | Inline first-launch task chooser (7 tasks + 10 templates) in the empty state; Skip persists; re-open from Preferences reset, Home or `Ctrl+K`; task flow imports a photo and opens the relevant Studio action/profile; existing Open/Demo actions stay clickable. |
+| Workspace simplification | **Implemented** | Independently collapsible tools/inspector panels (persisted), pointer-drag and arrow-key resizers (persisted widths), collapsible Studio sections with persisted open state, less cramped modal/sheet layouts; mobile slide-in drawer retained with no horizontal overflow. |
+| Four themes | **Implemented** | Crimson Studio, Old Master, Graphite Blue, Lagoon Calm in `THEMES` and CSS token blocks; existing six preserved. Automated WCAG AA ≥ 4.5:1 checks cover text/text-soft/muted on surfaces, text on background and primary ink on primary for all 10 themes. |
+| Export expansion | **Implemented (8-bit sRGB scope)** | `export_service.py`: 7 presets, custom width/height/percent/aspect, five resamplers, restrained sharpening, premultiplied-alpha resizing, exact estimate endpoint, metadata preserve/remove (EXIF, IPTC, XMP, ICC for JPEG; EXIF for PNG/WebP), orientation normalisation, alpha preserve/flatten, batch job over frozen snapshots with cancel and per-item failure/retry reporting, secure batch file serving. RAW/16-bit/HDR/wide-gamut output is explicitly out of scope. |
+| History & persistence | **Implemented** | History captures `canvas`, `alpha`, `background`, `depth`, `studio_last_plan`, `ai`; dependency scanning covers alpha/depth masks and background image assets; v1.4 operations are recorded; restoring older revisions removes metadata and assets that did not exist then. Original source assets remain immutable. |
+
+### 13.2 Verified installable models and licence notes
+
+| Model | Pinned artifact | SHA-256 | Licence record |
+|---|---|---|---|
+| MI-GAN inpainting | `andraniksargsyan/migan` @ `406830d0fa60666da0071c342ad2fbc8f30c5c64`, `migan_pipeline_v2.onnx`, 28,079,181 bytes, inputs RGB uint8 `[1,3,H,W]` + keep-mask `[1,1,H,W]` (0 fill / 255 keep) | `6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b` | MIT per model card (code and weights) |
+| BiRefNet Lite matte | `onnx-community/BiRefNet_lite-ONNX` @ `de15b22ba131738a16dff04aab8bdf8dc32e3ac1`, `birefnet_lite.onnx`, 224,005,088 bytes, input float32 `[1,3,1024,1024]` ImageNet RGB normalisation, output `[1,1,1024,1024]` logits | `5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333` | MIT per base model and ONNX model card |
+
+All other candidates in `model_manifest.json` remain non-installable with honest statuses and notices: FFDNet (`needs_conversion`), Real-ESRGAN variants (`license_review`), MediaPipe selfie/depth (`needs_runtime`), GFPGAN (`license_review`), SAM 2 (`needs_runtime`), PaddleOCR (`license_review`), CodeFormer/DFDNet/BRIA RMBG-2.0 (`restricted`, never downloaded). No licence is inferred from a code repository alone; these remain documentation entries only. See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+
+### 13.3 Hardware/runtime findings (local validation)
+
+Validated on Windows with `onnxruntime-directml 1.24.4`, AMD Radeon RX 6700 XT, 32 GB RAM, Python 3.11:
+
+| Model / provider | Cold inference (incl. session load) | Warm inference | Notes |
+|---|---:|---:|---|
+| MI-GAN / DirectML | 641 ms | 203 ms | 768×512 test image; selected pixels replaced, outside byte-exact. |
+| MI-GAN / CPU (`RASTERGATOR_AI_PROVIDER=cpu`) | — | 1,866 ms | Same test image; used as fallback/test override. |
+| BiRefNet Lite / DirectML | 7.25 s | 1.17 s | Requires unfused DML kernels (`GraphOptimizationLevel.ORT_DISABLE_ALL`) for this model; fused decoder graph failed with `0x8007000E` (E_OUTOFMEMORY) under `ORT_ENABLE_ALL`/`ORT_ENABLE_BASIC`. |
+| BiRefNet Lite / CPU | — | ~4.6 s (1024×1024 standalone check) | Full ORT graph optimisation enabled for CPU. |
+
+Provider selection prefers DirectML on Windows, then CUDA, else CPU, with CPU retry on session/inference failure. GPU sessions are cached (LRU, default 2) and unloaded on demand; explicit neural requests fail with 409/503 when the model/runtime is unavailable instead of silently substituting. Deterministic fallbacks remain available everywhere and are labelled with `synthesized: false` and a reason.
+
+### 13.4 Verification recorded for this implementation
+
+- Pure-Python fallback suite: **141 passed, 33 skipped** (skips: 29 native-only, 4 opt-in real-model tests, optional E2E module).
+- Native C++17 suite: **169 passed, 5 skipped**.
+- Playwright E2E: **11 passed** (8 existing desktop/mobile flows updated for 10 themes and layout, plus 3 v1.4 flows: welcome task → Studio → Auto Enhance v2 preview/apply → cleanup → Model Manager → collapsible/resizable workspace → export estimate + batch; template flow + new-theme persistence; mobile Studio drawer/export/Model Manager sheets).
+- Real-model opt-in tests: **4 passed locally** with `RASTERGATOR_REAL_MODEL_DIR` containing the two pinned ONNX files (installed+verified status, BiRefNet matte, MI-GAN inpainting with exact outside-mask preservation, disabled-model refusal + CPU override). They are skipped without that environment variable so CI does not need 252 MB of model weights.
+- New test modules: `tests/test_v14_models.py`, `tests/test_v14_models_api.py`, `tests/test_v14_studio_api.py`, `tests/test_v14_export.py`, `tests/test_v14_real_models.py`.
+
+### 13.5 Deliberate deviations / deferred work
+
+- **Two neural models, not a full zoo.** Only MI-GAN and BiRefNet Lite have a verified artifact, hash, licence record and working adapter in this release. FFDNet, Real-ESRGAN, GFPGAN, SAM 2, PaddleOCR and MediaPipe remain future work; the UI lists them transparently. This keeps the release from claiming features it cannot run.
+- **Classic fallbacks are first-class, not hidden stubs.** Denoise (NLM), upscale (Lanczos + restrained unsharp), face detail (local contrast/sharpening, no synthesis), depth (relative proxy) and text candidates (MSER) execute real deterministic algorithms and carry explicit fallback provenance.
+- **No universal "Retouch everything" stack.** Auto Enhance v2 is a profile of explicit stages with per-stage availability; Natural Correction still never invokes face, denoise, background or upscale stages. Preview is proxy-resolution and never commits; Apply uses full-resolution assets and one history revision.
+- **DirectML is not universally faster or memory-safe per graph.** BiRefNet needs unfused DML kernels on this adapter; MI-GAN benefits from DML. The runtime records actual provider and falls back to CPU on failure. No acceleration claim is made for untested hardware.
+- **Batch job queue is session-scoped.** Results/files persist under `data/exports/batch_<id>/` but job progress records are in memory; restarting the app does not resume an interrupted batch. Batch items render frozen snapshots captured at submission.
+- **Export stays 8-bit sRGB.** RAW, 16-bit/float, HDR and wide-gamut/ICC-managed output remain deferred; metadata toggles re-embed source segments rather than performing a colour-space conversion. EXIF Orientation is normalised to 1 because pixels are stored upright.
+- **Model installs require network access.** No models are bundled into the repository/package; the only outbound requests are explicit pinned HTTPS downloads from Model Manager. Loopback HTTP is permitted only when `RASTERGATOR_ALLOW_LOCAL_MODEL_URLS=1` for tests.

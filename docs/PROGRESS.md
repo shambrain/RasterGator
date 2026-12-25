@@ -1,6 +1,6 @@
 # RasterGator — progress & analysis dashboard
 
-_Last updated: 2026-12-19 - version 1.3.0 - branch `feat/v1.3-persistent-history` - PR pending to `main`_
+_Last updated: 2026-12-25 - version 1.4.0 - branch `feat/v1.4-ai-restoration-studio` - PR pending to `research/v1.4-ai-restoration-roadmap`_
 
 This page is the single source of truth for **what exists today, how it is verified, what is still rough, and what comes next**. It is written so a reviewer, collaborator or future session can assess the project quickly and pick up work without re-reading the whole codebase.
 
@@ -9,13 +9,13 @@ This page is the single source of truth for **what exists today, how it is verif
 | Item | Current state |
 |---|---|
 | App | RasterGator — calm, local-first, non-destructive photo editor |
-| Version | **1.3.0** (`rastergator/__init__.py`, `pyproject.toml`) |
+| Version | **1.4.0** (`rastergator/__init__.py`, `pyproject.toml`) |
 | Stack | Python 3.11 · FastAPI · NumPy / OpenCV / Pillow · **C++17 native extension (pybind11 + CMake + Visual Studio)** · dependency-free ES-module SPA |
 | Compute core | Optional C++17 kernels for `apply_adjustments` + `blend_layer`, automatic Python fallback. Status shown in-app (`C++17 · N threads` / `Python core`) and via `/api/meta → native` |
-| Desktop / mobile | 4-column desktop, responsive tablet, phone drawer with pinch & double-tap zoom; 6 themes; verified WCAG AA text contrast |
+| Desktop / mobile | 4-column desktop with independently collapsible/resizable tools and inspector panels, responsive tablet, phone drawer with pinch & double-tap zoom; 10 themes (six original + Crimson Studio, Old Master, Graphite Blue, Lagoon Calm); automated WCAG AA text/action contrast checks |
 | Data | Local only: `data/projects/<id>/project.json`, `assets/`, `masks/`, `thumb.jpg`, and `history/` (immutable `.json.gz` revisions, `index.json` + backup, named `snapshots/index.json`, `pending/` transaction journals); no account, cloud, telemetry or CDN |
-| Model | Bundled YOLOv8n ONNX (12.4 MB, Ultralytics AGPL-3.0) for on-device object detection |
-| Automated tests | **141 passed, 1 skipped** with native built (local) + **113 passed, 29 skipped** pure-Python fallback + **8 Playwright browser flows** passed (optional `RG_E2E=1`, desktop + mobile, including persistent-history backend restart scenario) |
+| Model | Bundled YOLOv8n ONNX (12.4 MB, Ultralytics AGPL-3.0) for on-device object detection; optional, explicit-install MI-GAN inpainting (28.1 MB) and BiRefNet Lite matte (224 MB) with pinned SHA-256 (MIT), executed via ONNX Runtime (DirectML/CUDA/CPU) and never loaded or downloaded at startup |
+| Automated tests | **169 passed, 5 skipped** with native built (local) + **141 passed, 33 skipped** pure-Python fallback + **11 Playwright browser flows** passed (optional `RG_E2E=1`, desktop + mobile, including v1.4 Studio/export/model-manager flows) + 4 opt-in real ONNX model tests passed locally with `RASTERGATOR_REAL_MODEL_DIR` |
 | CI | GitHub Actions on Ubuntu + Windows, Python 3.11 — fallback tests → native build (GCC / MSVC) → native tests → boot check. **Green** on PR #11 runs [50488839459](https://github.com/shambrain/RasterGator/actions/runs/50488839459), [50489329037](https://github.com/shambrain/RasterGator/actions/runs/50489329037) and [50491320884](https://github.com/shambrain/RasterGator/actions/runs/50491320884) (latest verified code commit `d0dc5fa`: Ubuntu 1m49s, Windows 3m27s). Later review/test-only commits re-run the same workflow; live status is on PR #11 checks. |
 | Native benchmark (12 threads, MSVC 19.52, 1600×1067) | Adjustments **3.4×**, overlay blend **24.9×**, 2-layer preview **4.0×**, full-res export **3.1×**, Auto Enhance apply plan **3.5×** vs Python reference; analysis 261 ms, plan 0.04 ms, scopes@720 49 ms |
 | Code size (approx.) | Backend Python ~2.8k lines · native C++/CMake 0.8k · frontend JS/CSS/HTML ~3.6k · tests ~3.8k Python · docs ~2.2k Markdown + 28 CC0 fixtures |
@@ -227,21 +227,21 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 
 ## 10. Proposed v1.4 — AI restoration, pixel tools and workspace evolution
 
-**Status: researched and scoped; not implemented.** This roadmap is documented in [AI_RESTORATION_RESEARCH.md](AI_RESTORATION_RESEARCH.md). It is deliberately separate from v1.3: PR #12 remains the persistent-history release and must be reviewed/merged independently.
+**Status: implemented on `feat/v1.4-ai-restoration-studio`; PR pending review against the `research/v1.4-ai-restoration-roadmap` branch.** The roadmap is documented in [AI_RESTORATION_RESEARCH.md](AI_RESTORATION_RESEARCH.md) (see section 13 for the as-built record). v1.3 was merged to `main` via PR #12.
 
 | Workstream | Proposed scope | Priority | Current state |
 |---|---|---:|---|
-| Auto Enhance v2 | Preserve calibrated Natural correction; add modular diagnosis/plan/preview and optional, separate neural-restoration stages | P0 | Research/design only |
-| Model manager/runtime | Versioned model registry, per-weight SHA-256 and licence metadata, opt-in downloads, ONNX/TFLite/NCNN adapters, bounded jobs, cancellation, progress and CPU fallback | P0 | Research/design only |
-| Background cutout/transparency | Better person/subject matte, editable hair/edge refinement, alpha-preserving PNG/WebP export and optional background replacement | P0 | Research/design only |
-| Object removal | Click/box/brush selection, editable mask, previewed inpainting, exact outside-mask preservation and non-destructive history | P0 | Research/design only |
-| Photo upscale/denoise | Real-ESRGAN family and FFDNet candidates, tiled inference and measurable CPU/GPU resource handling | P0 | Research/design only |
-| Text/logo/watermark cleanup | OCR candidate polygons + explicit user confirmation + mask-based inpainting | P1 | Research/design only |
-| Face restoration/depth effects | Opt-in face restore and depth/people masks with visible strength and provenance | P1 | Research/design only |
-| Onboarding and templates | First-launch task chooser and task-specific starting workflows; skippable and configurable | P1 | Research/design only |
-| Workspace simplification | Contextual inspector, independently collapsible panels, fewer duplicate cards, stable primary actions | P1 | Research/design only |
-| Four themes | Crimson Studio, Old Master, Graphite Blue and Lagoon Calm; preserve the existing six themes | P1 | Research/design only |
-| Export expansion | Export presets, resize/resampling/metadata/alpha options and batch queue; later formats only after pipeline support | P1 | Research/design only |
+| Auto Enhance v2 | Preserve calibrated Natural correction; add modular diagnosis/plan/preview and optional, separate neural-restoration stages | P0 | **Implemented** — 7 profiles, plan/preview/apply, provenance; legacy `/enhance/*` compatible |
+| Model manager/runtime | Versioned model registry, per-weight SHA-256 and licence metadata, opt-in downloads, ONNX/TFLite/NCNN adapters, bounded jobs, cancellation, progress and CPU fallback | P0 | **Implemented** — manifest/manager/jobs/ONNX adapters; TFLite/NCNN adapters not added |
+| Background cutout/transparency | Better person/subject matte, editable hair/edge refinement, alpha-preserving PNG/WebP export and optional background replacement | P0 | **Implemented** — GrabCut + opt-in BiRefNet Lite, real alpha, transparent/solid/gradient/image backgrounds; mask is editable through existing layer-mask tools |
+| Object removal | Click/box/brush selection, editable mask, previewed inpainting, exact outside-mask preservation and non-destructive history | P0 | **Implemented** — Telea fallback + opt-in MI-GAN, box/stroke/mask selection, exact outside-mask preservation, history |
+| Photo upscale/denoise | Real-ESRGAN family and FFDNet candidates, tiled inference and measurable CPU/GPU resource handling | P0 | **Partly implemented** — NLM denoise + Lanczos upscale with preview/apply/history; FFDNet/Real-ESRGAN artifacts remain non-installable pending verified artifacts/licences |
+| Text/logo/watermark cleanup | OCR candidate polygons + explicit user confirmation + mask-based inpainting | P1 | **Partly implemented** — MSER text-like candidate regions for review + explicit box/mask cleanup; OCR model deferred |
+| Face restoration/depth effects | Opt-in face restore and depth/people masks with visible strength and provenance | P1 | **Implemented as labelled classic fallbacks** — local face detail (no synthesis), approximate relative depth mask + lens blur; GFPGAN/CodeFormer/MediaPipe remain non-installable |
+| Onboarding and templates | First-launch task chooser and task-specific starting workflows; skippable and configurable | P1 | **Implemented** — inline 7-task chooser + 10 templates, skippable, persisted, re-openable from Home/Preferences/Ctrl+K |
+| Workspace simplification | Contextual inspector, independently collapsible panels, fewer duplicate cards, stable primary actions | P1 | **Implemented** — collapsible/resizable persisted tools & inspector panels, collapsible Studio sections, compact modal/sheet layouts |
+| Four themes | Crimson Studio, Old Master, Graphite Blue and Lagoon Calm; preserve the existing six themes | P1 | **Implemented** — 10 themes with automated WCAG AA ≥ 4.5:1 token contrast checks |
+| Export expansion | Export presets, resize/resampling/metadata/alpha options and batch queue; later formats only after pipeline support | P1 | **Implemented (8-bit sRGB)** — 7 presets, resize/aspect/percent/resample/sharpen, estimate, metadata toggles, alpha/WebP, frozen batch queue/cancel/retry; RAW/16-bit/HDR deferred |
 
 ### Current v1.3 release gate
 
@@ -249,7 +249,7 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 - CI run 50503024956: reported green on Ubuntu and Windows.
 - Reported final-head verification: 113 passed / 29 skipped (Python fallback), 141 passed / 1 skipped (native MSVC), 8 Playwright E2E flows, 28 CC0 fixture hashes verified.
 - Codex code review: final-head review reported no findings. Codex security review did not start; no security report exists.
-- Do not mark v1.4 features as shipped until they have runtime implementation, API/UI wiring, regression coverage, full-resolution output validation and persistence/history tests.
+- v1.4 features are implemented on the feature branch with API/UI wiring, regression coverage, full-resolution export/alpha checks and persistence/history tests; keep them marked as release-candidate until PR review and CI on the feature branch are green and the PR is merged.
 
 ### Model and licensing decisions to preserve
 
@@ -279,3 +279,16 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 - Research document commit: acdc117c85677f0bcba9c6bc094db07012a4751d.
 - Progress addendum commit: cce916a136371de3de2b3879917b81ab66c71af4.
 - PR #13 CI run 50508359478 was in progress at the last status check; do not claim it is green until the run concludes.
+
+### 10.1 v1.4 implementation verification (2026-12-25)
+
+- **Code:** `rastergator/model_manifest.json`, `model_registry.py`, `model_runtime.py`, `jobs.py`, `studio_service.py`, `export_service.py`; routes in `app.py`; RGBA/alpha rendering in `engine/pipeline.py`; expanded history state/dependency tracking in `history.py`; source metadata extraction/normalisation in `store.py`; Studio UI, models modal, expanded export modal, welcome chooser, collapsible/resizable workspace in `static/`; 4 new theme token blocks in `static/css/app.css`.
+- **API surface (additive to v1.2/v1.3):**
+  - `GET /api/models`, `GET /api/models/{id}`, `POST /api/models/{id}/install|verify|disable|enable`, `DELETE /api/models/{id}`, `POST /api/models/unload`, `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`.
+  - `POST /api/projects/{pid}/studio/auto-enhance/analyze|preview|apply`; `POST .../studio/background`, `.../studio/background-asset`, `.../studio/object-remove`, `.../studio/detect-text`, `.../studio/heal-clone`, `.../studio/denoise`, `.../studio/upscale`, `.../studio/face-restore`, `.../studio/depth`, `.../studio/depth-blur`.
+  - `GET /api/projects/{pid}/export` (extended options), `GET .../export/estimate`, `POST /api/export/batch`, `GET /api/exports/{batch_id}/{filename}`; alpha-aware `GET .../render` (`png`/`webp` keep real alpha for transparent projects).
+- **Opt-in models verified for install:** MI-GAN `migan_pipeline_v2.onnx` (28,079,181 bytes, SHA-256 `6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b`, HF `andraniksargsyan/migan` rev `406830d0fa60666da0071c342ad2fbc8f30c5c64`) and BiRefNet Lite `birefnet_lite.onnx` (224,005,088 bytes, SHA-256 `5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333`, HF `onnx-community/BiRefNet_lite-ONNX` rev `de15b22ba131738a16dff04aab8bdf8dc32e3ac1`); both MIT per model cards. All other manifest candidates are non-installable with honest statuses; CodeFormer/DFDNet/BRIA RMBG-2.0 stay restricted.
+- **Measured locally (Windows, AMD RX 6700 XT, `onnxruntime-directml 1.24.4`, 768×512 test image):** MI-GAN DML cold 641 ms / warm 203 ms (CPU 1,866 ms); BiRefNet Lite DML cold 7.25 s / warm 1.17 s. BiRefNet's fused DML decoder graph failed with `0x8007000E`; using unfused DML kernels (`ORT_DISABLE_ALL`) for BiRefNet on DML is stable and fast. CPU keeps full graph optimisation.
+- **Tests:** fallback backend **141 passed, 33 skipped**; native backend **169 passed, 5 skipped**; Playwright **11 passed** (8 existing flows updated for 10 themes + 3 new v1.4 flows); 4 opt-in real-model tests pass locally with `RASTERGATOR_REAL_MODEL_DIR` set (skipped otherwise). New suites: `tests/test_v14_models.py` (14), `tests/test_v14_models_api.py` (1), `tests/test_v14_studio_api.py` (7), `tests/test_v14_export.py` (6), `tests/test_v14_real_models.py` (4, opt-in).
+- **Explicitly deferred / not claimed:** FFDNet, Real-ESRGAN, GFPGAN, SAM 2, PaddleOCR and MediaPipe adapters; neural super-resolution, neural denoise, generative face restoration, OCR/depth models; RAW/16-bit/HDR/wide-gamut export; persistent cross-restart batch queues; TFLite/NCNN runtimes. Classic fallbacks are real deterministic implementations and are labelled with `synthesized: false` and a reason; no universal auto-stack was added.
+- **Release state:** branch `feat/v1.4-ai-restoration-studio` is stacked on `research/v1.4-ai-restoration-roadmap` (PR #13 remains open research). No merge to `main` is implied; live CI and review status belong on the new v1.4 PR.

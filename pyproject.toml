@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rastergator"
-version = "1.3.0"
-description = "Calm, local-first, non-destructive photo editor with real layers, masks, object detection, sky replacement and colour reference matching."
+version = "1.4.0"
+description = "Calm, local-first photo editor with non-destructive layers, AI restoration studio, precision pixel tools and persistent history."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -24,6 +24,8 @@ dependencies = [
   "numpy>=1.26",
   "opencv-contrib-python-headless>=4.10",
   "pydantic>=2.7",
+  "onnxruntime-directml>=1.20; sys_platform == 'win32'",
+  "onnxruntime>=1.20; sys_platform != 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -36,7 +38,7 @@ rastergator = "rastergator.__main__:main"
 include = ["rastergator*"]
 
 [tool.setuptools.package-data]
-rastergator = ["static/**/*"]
+rastergator = ["static/**/*", "model_manifest.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

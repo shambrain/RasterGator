@@ -39,6 +39,10 @@ def test_index_static_and_fallback(client):
         assert r.status_code == 200 and ctype in r.headers["content-type"] and len(r.content) > 2000
     r = client.get("/static/img/rastergator.png")
     assert r.status_code == 200 and r.headers["content-type"] == "image/png" and len(r.content) > 10000
+    for name in ("deveg-logo.png", "deveg-logo-light.png"):
+        logo = client.get(f"/static/img/{name}")
+        assert logo.status_code == 200 and logo.headers["content-type"] == "image/png" and len(logo.content) > 10000
+        assert name in client.get("/static/js/app.js").text
     assert client.get("/favicon.ico").status_code == 200
     for sky in ("azure_drift.jpg", "golden_calm.jpg", "pastel_dawn.jpg"):
         r = client.get(f"/static/assets/skies/{sky}")
@@ -65,9 +69,12 @@ def test_meta_describes_real_engine(client):
     assert len(meta["presets"]) == 8 and len(meta["tones"]) == 6
     assert {"normal", "multiply", "screen", "overlay", "soft_light", "luminosity", "color"} <= set(meta["blend_modes"])
     themes = meta["themes"]
-    assert len(themes) == 6
+    assert len(themes) == 10
     assert themes[0]["id"] == "rastergator" and themes[0]["mode"] == "light"
-    assert {t["id"] for t in themes} == {"rastergator", "blue-hour", "paper-calm", "forest-mist", "slate-studio", "midnight-contrast"}
+    assert {t["id"] for t in themes} == {
+        "rastergator", "blue-hour", "paper-calm", "forest-mist", "slate-studio", "midnight-contrast",
+        "crimson-studio", "old-master", "graphite-blue", "lagoon-calm",
+    }
     for t in themes:
         assert len(t["swatch"]) >= 5 and len(t["note"]) > 20 and t["mode"] in ("light", "dark")
     skies = meta["skies"]

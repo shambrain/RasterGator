@@ -404,3 +404,112 @@ class SnapshotDeleteResponse(BaseModel):
     ok: bool
     deleted: bool
     snapshot_id: str
+
+
+# --------------------------------------------------------------------------- v1.4 AI Studio / pixel tools / exports
+class StudioAutoEnhanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    profile: str = Field(default="natural_correction", max_length=40)
+    preferences: Optional[AutoEnhancePreferences] = None
+    operations: Optional[list[str]] = None
+
+
+class BackgroundSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["transparent", "solid", "gradient", "image"] = "transparent"
+    color: str = Field(default="#ffffff", max_length=40)
+    top: str = Field(default="#f5f8ff", max_length=40)
+    bottom: str = Field(default="#cddaf0", max_length=40)
+    asset: Optional[str] = Field(default=None, max_length=160)
+    scale: float = Field(default=1.0, ge=0.1, le=5.0)
+    offset_x: float = Field(default=0.0, ge=-2.0, le=2.0)
+    offset_y: float = Field(default=0.0, ge=-2.0, le=2.0)
+
+
+class BackgroundRemoveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    method: str = Field(default="auto", max_length=24)
+    mask_id: Optional[str] = Field(default=None, max_length=64)
+    strokes: list[Stroke] = Field(default_factory=list, max_length=80)
+    feather: float = Field(default=1.2, ge=0.0, le=12.0)
+    background: Optional[BackgroundSpec] = None
+
+
+class ObjectRemoveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    method: str = Field(default="auto", max_length=24)
+    mask_id: Optional[str] = Field(default=None, max_length=64)
+    boxes: list[list[float]] = Field(default_factory=list, max_length=60)
+    strokes: list[Stroke] = Field(default_factory=list, max_length=80)
+    feather: float = Field(default=0.0, ge=0.0, le=8.0)
+
+
+class DenoiseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    strength: float = Field(default=50.0, ge=0.0, le=100.0)
+    mode: Literal["balanced", "color", "colour", "luminance"] = "balanced"
+    preserve_texture: float = Field(default=55.0, ge=0.0, le=100.0)
+    preview: bool = False
+
+
+class UpscaleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scale: float = Field(default=2.0, ge=1.0, le=8.0)
+    width: Optional[int] = Field(default=None, ge=16, le=16384)
+    height: Optional[int] = Field(default=None, ge=16, le=16384)
+    method: str = Field(default="auto", max_length=24)
+    sharpen: bool = True
+    preview: bool = False
+
+
+class FaceRestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    strength: float = Field(default=35.0, ge=0.0, le=100.0)
+    preview: bool = False
+
+
+class HealCloneRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["heal", "clone"] = "heal"
+    strokes: list[Stroke] = Field(default_factory=list, max_length=80)
+    radius: float = Field(default=0.02, gt=0.0, le=0.5)
+    feather: float = Field(default=1.0, ge=0.0, le=20.0)
+    source: Optional[dict[str, float]] = None
+
+
+class DepthBlurRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    focus: float = Field(default=0.5, ge=0.0, le=1.0)
+    strength: float = Field(default=40.0, ge=0.0, le=100.0)
+    falloff: float = Field(default=0.25, ge=0.05, le=1.0)
+
+
+class ExportOptionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    format: Literal["jpeg", "jpg", "png", "webp"] = "jpeg"
+    quality: int = Field(default=92, ge=30, le=100)
+    preset: Optional[str] = Field(default=None, max_length=40)
+    width: Optional[int] = Field(default=None, ge=16, le=20000)
+    height: Optional[int] = Field(default=None, ge=16, le=20000)
+    percent: Optional[float] = Field(default=None, ge=5.0, le=800.0)
+    resample: str = Field(default="lanczos", max_length=20)
+    sharpen: Optional[bool] = None
+    preserve_exif: bool = True
+    preserve_iptc: bool = True
+    preserve_xmp: bool = True
+    preserve_icc: bool = True
+    preserve_alpha: Optional[bool] = None
+    background_color: str = Field(default="#ffffff", max_length=40)
+    dpi: Optional[int] = Field(default=None, ge=72, le=1200)
+
+
+class BatchExportItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str = Field(min_length=8, max_length=32)
+    options: ExportOptionsRequest = Field(default_factory=ExportOptionsRequest)
+    output_name: Optional[str] = Field(default=None, max_length=120)
+
+
+class BatchExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[BatchExportItem] = Field(min_length=1, max_length=100)

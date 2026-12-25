@@ -52,7 +52,8 @@ OPERATIONS = {
     "import", "history_started", "adjustment", "preset", "auto_enhance", "layer_add", "layer_delete",
     "layer_reorder", "mask_create", "mask_edit", "sky_replace", "reference_match", "overlay_add", "retouch",
     "crop", "rotate", "flip", "white_balance_pick", "undo", "redo", "revision_restore", "snapshot_restore",
-    "recovery", "other",
+    "recovery", "other", "background_remove", "object_remove", "heal_clone", "denoise", "upscale",
+    "face_restore", "depth_mask", "depth_blur", "studio_restore", "auto_enhance_v2",
 }
 
 # --------------------------------------------------------------------------- exceptions
@@ -288,7 +289,17 @@ def editable_state(doc: dict) -> dict:
         "original_asset": doc.get("original_asset") or "asset:source.png",
         "auto_enhance": _clone(doc.get("auto_enhance")) if isinstance(doc.get("auto_enhance"), dict) else None,
         "retouched": bool(doc.get("retouched", False)),
+        "alpha": _clone(doc.get("alpha")) if doc.get("alpha") else None,
+        "background": _clone(doc.get("background")) if isinstance(doc.get("background"), dict) else None,
+        "depth": _clone(doc.get("depth")) if isinstance(doc.get("depth"), dict) else None,
+        "studio_last_plan": _clone(doc.get("studio_last_plan")) if isinstance(doc.get("studio_last_plan"), dict) else None,
+        "ai": _clone(doc.get("ai")) if isinstance(doc.get("ai"), dict) else None,
     }
+    if isinstance(doc.get("canvas"), dict):
+        try:
+            state["canvas"] = {"width": int(doc["canvas"]["width"]), "height": int(doc["canvas"]["height"])}
+        except Exception:
+            pass
     return state
 
 
@@ -306,6 +317,9 @@ def editable_asset_names(state: dict) -> list[str]:
 
     add(state.get("base_asset"))
     add(state.get("original_asset"))
+    bg = state.get("background")
+    if isinstance(bg, dict) and bg.get("mode") == "image":
+        add(bg.get("asset"))
     for layer in state.get("layers") or []:
         add(layer.get("sky_asset"))
         add(layer.get("reference_asset"))
@@ -314,17 +328,31 @@ def editable_asset_names(state: dict) -> list[str]:
 
 
 def editable_mask_ids(state: dict) -> list[str]:
-    return sorted({str(layer.get("mask")) for layer in (state.get("layers") or []) if layer.get("mask")})
+    ids = {str(layer.get("mask")) for layer in (state.get("layers") or []) if layer.get("mask")}
+    alpha = state.get("alpha")
+    if isinstance(alpha, dict) and alpha.get("mask"):
+        ids.add(str(alpha["mask"]))
+    elif isinstance(alpha, str) and alpha:
+        ids.add(alpha)
+    depth = state.get("depth")
+    if isinstance(depth, dict) and depth.get("mask"):
+        ids.add(str(depth["mask"]))
+    return sorted(ids)
 
 
 def apply_state_to_document(doc: dict, state: dict) -> dict:
-    """Return a copy of doc with editable state restored, preserving immutable source/canvas metadata."""
+    """Return a copy of doc with editable state restored, preserving immutable source metadata."""
     out = _clone(doc)
     out["name"] = _safe_name(str(state.get("name") or "Untitled"), "Untitled")
     out["layers"] = _clone(state.get("layers") or [])
     out["selected_layer"] = state.get("selected_layer")
     out["transform"] = _clone(state.get("transform") or _normalize_transform({}))
     out["base_asset"] = state.get("base_asset")
+    if isinstance(state.get("canvas"), dict):
+        try:
+            out["canvas"] = {"width": int(state["canvas"]["width"]), "height": int(state["canvas"]["height"])}
+        except Exception:
+            pass
     if isinstance(state.get("auto_enhance"), dict):
         out["auto_enhance"] = _clone(state["auto_enhance"])
     else:
@@ -333,6 +361,11 @@ def apply_state_to_document(doc: dict, state: dict) -> dict:
         out["retouched"] = True
     else:
         out.pop("retouched", None)
+    for key in ("alpha", "background", "depth", "studio_last_plan", "ai"):
+        if state.get(key):
+            out[key] = _clone(state[key])
+        else:
+            out.pop(key, None)
     return out
 
 
