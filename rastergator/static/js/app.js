@@ -20,6 +20,9 @@ let redoStack = [];
 let syncPromise = null;
 let pendingSync = false;
 let syncTimer = null;
+let activeEdit = null;
+let pendingMeta = null;
+const newOperationId = () => `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 let lastRecentsRefresh = 0;
 let sessionStart = Date.now();
 let lastHist = null;
@@ -49,6 +52,9 @@ const ui = {
   prefsOpen: false,
   scopeType: 'waveform', scopeRegion: 'image', scopesData: null, scopesLoading: false, scopesError: '',
   scopesSeq: 0,
+  historyLoading: false, historyBusy: false, historyData: null, historySnapshots: null, historyError: '',
+  historySelected: null, historyDetail: null, historyOffset: 0, historyHasMore: false,
+  historyModalOpen: false, modalKind: null, modalReturnFocus: null,
 };
 const AE_IMPORT_PREF_KEY = 'rg-auto-enhance-new';
 const autoEnhanceOnImport = () => localStorage.getItem(AE_IMPORT_PREF_KEY) !== '0';
@@ -57,16 +63,31 @@ let paletteIndex = 0;
 
 /* ------------------------------------------------------------------ tiny API */
 async function api(path, options = {}) {
-  const opts = { ...options };
+  const opts = { ...options, headers: { ...(options.headers || {}) } };
+  const method = (opts.method || 'GET').toUpperCase();
+  if (state && method !== 'GET' && path.startsWith(`/api/projects/${state.id}`) &&
+      !Object.keys(opts.headers).some(k => k.toLowerCase() === 'x-rastergator-expected-head')) {
+    const head = state._history?.head_revision_id;
+    if (head) opts.headers['X-RasterGator-Expected-Head'] = head;
+  }
   if (opts.body && !(opts.body instanceof FormData) && typeof opts.body !== 'string') {
     opts.body = JSON.stringify(opts.body);
-    opts.headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+    opts.headers = { 'Content-Type': 'application/json', ...opts.headers };
   }
   const res = await fetch(path, opts);
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
-    try { const j = await res.json(); if (j.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (_) {}
-    throw new Error(detail);
+    let parsed = null;
+    try {
+      const j = await res.json();
+      if (j.detail) {
+        parsed = typeof j.detail === 'string' ? j.detail : j.detail;
+        detail = typeof j.detail === 'string' ? j.detail : (j.detail.message || JSON.stringify(j.detail));
+      }
+    } catch (_) {}
+    const err = new Error(detail);
+    err.status = res.status; err.detail = parsed;
+    throw err;
   }
   const ct = res.headers.get('content-type') || '';
   return ct.includes('application/json') ? res.json() : res;
@@ -91,7 +112,7 @@ function setCalmMessage(msg) { if (els.calmMessage) els.calmMessage.textContent 
 
 /* ------------------------------------------------------------------ snapshot / history */
 function snapshot() {
-  return clone({ layers: state.layers, selected_layer: state.selected_layer, transform: state.transform,
+  return clone({ name: state.name, layers: state.layers, selected_layer: state.selected_layer, transform: state.transform,
     base_asset: state.base_asset, auto_enhance: state.auto_enhance ?? null });
 }
 function pushHistory() {
@@ -103,6 +124,7 @@ function pushHistory() {
 }
 function popHistory() { history.pop(); updateHistoryButtons(); }
 function applySnapshot(snap) {
+  if (snap.name !== undefined) { state.name = snap.name; if (els.docName) els.docName.value = state.name; }
   state.layers = clone(snap.layers);
   state.selected_layer = snap.selected_layer;
   state.transform = clone(snap.transform);
@@ -115,18 +137,77 @@ function updateHistoryButtons() {
   els.btnUndo.disabled = !state || history.length === 0;
   els.btnRedo.disabled = !state || redoStack.length === 0;
 }
+function canonicalOperationLabel(op) {
+  const labels = {
+    import: 'Imported photo', history_started: 'History started', adjustment: 'Adjustment changed',
+    preset: 'Look applied', auto_enhance: 'Auto Enhance updated', layer_add: 'Layer added',
+    layer_delete: 'Layer deleted', layer_reorder: 'Layer order changed', mask_create: 'Mask created',
+    mask_edit: 'Mask edited', sky_replace: 'Sky replaced', reference_match: 'Colour reference added',
+    overlay_add: 'Overlay added', retouch: 'Retouch applied', crop: 'Crop changed', rotate: 'Rotated',
+    flip: 'Flipped', white_balance_pick: 'White balance picked', undo: 'Undid change', redo: 'Redid change',
+    revision_restore: 'Revision restored', snapshot_restore: 'Snapshot restored', recovery: 'Recovered state',
+    other: 'Project edited',
+  };
+  return labels[op] || 'Project updated';
+}
+function beginEdit(operation, label) {
+  const op = operation || 'adjustment';
+  if (!activeEdit || activeEdit.operation !== op) {
+    activeEdit = { id: newOperationId(), operation: op, label: label || canonicalOperationLabel(op) };
+  } else if (label) {
+    activeEdit.label = label;
+  }
+  pendingMeta = { operation: activeEdit.operation, label: activeEdit.label, operation_id: activeEdit.id, finalize: false };
+  return pendingMeta;
+}
+function finishEdit() {
+  if (!activeEdit) return false;
+  pendingMeta = { operation: activeEdit.operation, label: activeEdit.label, operation_id: activeEdit.id, finalize: true };
+  activeEdit = null;
+  return true;
+}
+function queueDiscreteEdit(operation, label) {
+  const op = operation || 'adjustment';
+  activeEdit = null;
+  pendingMeta = { operation: op, label: label || canonicalOperationLabel(op), operation_id: newOperationId(), finalize: true };
+  return pendingMeta;
+}
+function finalizeActiveEdit() {
+  if (!finishEdit()) return false;
+  pendingSync = true;
+  setSaveState('saving');
+  scheduleSync(0);
+  return true;
+}
+async function prepareServerAction() {
+  if (!state) return false;
+  const startId = state.id;
+  await flushSync();
+  if (!state || state.id !== startId) return false;
+  if (pendingSync || els.saveState?.dataset.state === 'error') {
+    toast('Pending edits could not be saved. Resolve the save error before continuing.', 'error');
+    return false;
+  }
+  return true;
+}
 async function undo() {
+  if (!state || !history.length) return;
+  await flushSync();
   if (!state || !history.length) return;
   redoStack.push(snapshot());
   applySnapshot(history.pop());
+  queueDiscreteEdit('undo', 'Undid last change');
   renderAll(); setStatus('Undid last change');
   pendingSync = true; setSaveState('saving'); await runSync();
-  setCalmMessage('Undone. Take your time — every step is reversible.');
+  setCalmMessage('Undone. Take your time - every step is reversible.');
 }
 async function redo() {
   if (!state || !redoStack.length) return;
+  await flushSync();
+  if (!state || !redoStack.length) return;
   history.push(snapshot());
   applySnapshot(redoStack.pop());
+  queueDiscreteEdit('redo', 'Redid change');
   renderAll(); setStatus('Redid change');
   pendingSync = true; setSaveState('saving'); await runSync();
 }
@@ -160,6 +241,8 @@ function adoptDoc(doc, { preserveView = false } = {}) {
       ui.previewBitmap = null;
       els.canvasStack?.classList.add('hidden');
       ui.scopesData = null; ui.scopesError = ''; ui.scopeRegion = 'image'; ui.scopesSeq++;
+      ui.historyData = null; ui.historySnapshots = null; ui.historySelected = null; ui.historyDetail = null;
+      ui.historyLoading = false; ui.historyError = '';
     }
   } else {
     ui.detections = Array.isArray(state.ai.detections) ? state.ai.detections : ui.detections;
@@ -243,9 +326,10 @@ function setSaveState(kind) {
   pill.dataset.state = kind;
   txt.textContent = kind === 'saving' ? 'Saving…' : kind === 'saved' ? 'Saved locally' : kind === 'error' ? 'Save failed' : 'Local · private';
 }
-function markChanged({ history: push = false, delay = 80, message = null } = {}) {
+function markChanged({ history: push = false, delay = 80, message = null, operation = 'adjustment', label = null } = {}) {
   if (!state) return;
   if (push) pushHistory();
+  queueDiscreteEdit(operation, label || message || canonicalOperationLabel(operation));
   setSaveState('saving');
   if (message) setStatus(message);
   scheduleSync(delay);
@@ -267,13 +351,31 @@ async function runSync() {
       pendingSync = false;
       const cur = state;
       if (!cur) break;
+      const meta = pendingMeta || {
+        operation: activeEdit?.operation || 'adjustment',
+        label: activeEdit?.label || 'Project edited',
+        operation_id: activeEdit?.id || newOperationId(),
+        finalize: !activeEdit,
+      };
+      pendingMeta = null;
+      const expectedHead = cur._history?.head_revision_id || null;
       setSaveState('saving');
       try {
-        const body = { layers: cur.layers, selected_layer: cur.selected_layer, transform: cur.transform,
-          base_asset: cur.base_asset, name: cur.name, auto_enhance: cur.auto_enhance ?? null };
-        const doc = await api(`/api/projects/${cur.id}`, { method: 'PUT', body });
+        const body = {
+          layers: cur.layers, selected_layer: cur.selected_layer, transform: cur.transform,
+          base_asset: cur.base_asset, name: cur.name, auto_enhance: cur.auto_enhance ?? null,
+          operation: meta.operation, label: meta.label, operation_id: meta.operation_id, finalize: !!meta.finalize,
+        };
+        if (expectedHead) body.expected_head_revision_id = expectedHead;
+        const doc = await api(`/api/projects/${cur.id}`, {
+          method: 'PUT', body,
+          headers: expectedHead ? { 'X-RasterGator-Expected-Head': expectedHead } : {},
+        });
         cur.updated_at = doc.updated_at;
+        cur.name = doc.name ?? cur.name;
+        if (doc._history) cur._history = doc._history;
         if (cur === state) {
+          renderHistoryCard();
           if (!pendingSync) {
             setSaveState('saved');
             await Promise.all([loadPreview(), loadHistogram()]);
@@ -284,7 +386,8 @@ async function runSync() {
         pendingSync = false;
         if (cur === state) {
           setSaveState('error');
-          toast(`Save failed: ${e.message}`, 'error'); setStatus('Save failed — check the console');
+          const msg = e.status === 409 ? 'Save conflict - reload this project before continuing.' : `Save failed: ${e.message}`;
+          toast(msg, 'error'); setStatus(e.status === 409 ? 'Save conflict - newer revision on server' : 'Save failed - check the console');
         }
         break;
       }
@@ -293,8 +396,12 @@ async function runSync() {
   syncPromise = active;
   try { await active; } finally { if (syncPromise === active) syncPromise = null; }
 }
-async function flushSync() {
+async function flushSync({ finalize = true } = {}) {
   if (!state) return;
+  if (finalize && (activeEdit || pendingMeta)) {
+    if (activeEdit) finishEdit();
+    pendingSync = true;
+  }
   // Drain both an in-flight save and any edits queued while that save (or its preview refresh) was running.
   for (let i = 0; i < 20; i++) {
     if (syncPromise) { await syncPromise; continue; }
@@ -484,6 +591,7 @@ function renderAll() {
   updateChrome();
   renderAeCard();
   renderScopesCard();
+  renderHistoryCard();
   renderLeftPanel();
   updateChrome();
   scheduleOverlay();
@@ -792,13 +900,13 @@ async function handleAction(action, el, ev) {
     case 'go-layers': ui.tab = 'layers'; renderAll(); break;
     case 'toggle-visible': {
       const layer = state.layers.find(l => l.id === el.dataset.layer); if (!layer) break;
-      pushHistory(); layer.visible = !layer.visible; markChanged({ message: `${layer.name} ${layer.visible ? 'shown' : 'hidden'}` }); renderLeftPanel();
+      pushHistory(); layer.visible = !layer.visible; markChanged({ operation: 'adjustment', label: `${layer.name} ${layer.visible ? 'shown' : 'hidden'}`, message: `${layer.name} ${layer.visible ? 'shown' : 'hidden'}` }); renderLeftPanel();
       break;
     }
-    case 'rotate': pushHistory(); state.transform.rotate = ((Number(state.transform.rotate) || 0) + 90) % 360; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ message: 'Rotated 90° (non-destructive)' }); renderAll(); break;
-    case 'flip-h': pushHistory(); state.transform.flip_h = !state.transform.flip_h; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ message: 'Flipped horizontally' }); renderAll(); break;
-    case 'flip-v': pushHistory(); state.transform.flip_v = !state.transform.flip_v; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ message: 'Flipped vertically' }); renderAll(); break;
-    case 'reset-transform': pushHistory(); state.transform = { rotate: 0, flip_h: false, flip_v: false, crop: null }; invalidateViewCaches(true); markChanged({ message: 'Frame reset' }); renderAll(); break;
+    case 'rotate': pushHistory(); state.transform.rotate = ((Number(state.transform.rotate) || 0) + 90) % 360; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ operation: 'rotate', label: 'Rotated 90° (non-destructive)' }); renderAll(); break;
+    case 'flip-h': pushHistory(); state.transform.flip_h = !state.transform.flip_h; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ operation: 'flip', label: 'Flipped horizontally', message: 'Flipped horizontally' }); renderAll(); break;
+    case 'flip-v': pushHistory(); state.transform.flip_v = !state.transform.flip_v; invalidateViewCaches(true); ui.tool = 'select'; markChanged({ operation: 'flip', label: 'Flipped vertically', message: 'Flipped vertically' }); renderAll(); break;
+    case 'reset-transform': pushHistory(); state.transform = { rotate: 0, flip_h: false, flip_v: false, crop: null }; invalidateViewCaches(true); markChanged({ operation: 'crop', label: 'Frame reset', message: 'Frame reset' }); renderAll(); break;
     case 'crop': {
       const a = el.dataset.aspect; pushHistory();
       if (!a) state.transform.crop = null;
@@ -809,7 +917,7 @@ async function handleAction(action, el, ev) {
         if (target >= 1) { cw = 1; ch = 1 / target; } else { cw = target; ch = 1; }
         state.transform.crop = [Number(((1 - cw) / 2).toFixed(5)), Number(((1 - ch) / 2).toFixed(5)), Number(cw.toFixed(5)), Number(ch.toFixed(5))];
       }
-      invalidateViewCaches(true); ui.tool = 'select'; markChanged({ message: a ? `Centre crop ${el.textContent.trim()}` : 'Crop removed' }); renderAll();
+      invalidateViewCaches(true); ui.tool = 'select'; markChanged({ operation: 'crop', label: a ? `Centre crop ${el.textContent.trim()}` : 'Crop removed', message: a ? `Centre crop ${el.textContent.trim()}` : 'Crop removed' }); renderAll();
       break;
     }
     case 'auto-tone': case 'auto-wb': {
@@ -817,7 +925,7 @@ async function handleAction(action, el, ev) {
       try {
         setBusy(el, true);
         const res = await api(`/api/projects/${pid()}/auto`, { method: 'POST', body: { mode: action === 'auto-tone' ? 'tone' : 'wb', layer_id: sel.id } });
-        pushHistory(); Object.assign(sel.adjustments, res.adjustments); markChanged({ message: action === 'auto-tone' ? 'Auto tone applied — sliders are yours to refine' : 'Auto white balance applied' }); renderLeftPanel();
+        pushHistory(); Object.assign(sel.adjustments, res.adjustments); markChanged({ operation: action === 'auto-wb' ? 'white_balance_pick' : 'adjustment', label: action === 'auto-tone' ? 'Auto tone applied' : 'Auto white balance applied', message: action === 'auto-tone' ? 'Auto tone applied — sliders are yours to refine' : 'Auto white balance applied' }); renderLeftPanel();
         toast(action === 'auto-tone' ? 'Auto tone set the sliders. Adjust anything that feels off.' : 'White balance balanced from neutral tones.', 'success');
       } catch (e) { toast(e.message, 'error'); } finally { setBusy(el, false); }
       break;
@@ -826,7 +934,7 @@ async function handleAction(action, el, ev) {
       if (!sel || sel.type !== 'adjustment') break;
       pushHistory(); const keepRef = sel.adjustments?.reference_strength ?? 75; sel.adjustments = { ...META.adjustments.reduce((o, s) => (o[s.key] = s.default, o), {}), tone_curve: 'linear' };
       if (sel.reference_asset) sel.adjustments.reference_strength = keepRef;
-      markChanged({ message: 'Layer reset' }); renderLeftPanel(); break;
+      markChanged({ operation: 'adjustment', label: 'Layer reset', message: 'Layer reset' }); renderLeftPanel(); break;
     }
     case 'toggle-mask': ui.showMask = !ui.showMask; renderLeftPanel(); scheduleOverlay(); break;
     case 'mask-mode': ui.maskMode = el.dataset.mode; ui.tool = 'brush'; ensureBrushAllowed(); renderLeftPanel(); updateChrome(); break;
@@ -848,31 +956,31 @@ async function handleAction(action, el, ev) {
     }
     case 'clear-detections': ui.detections = []; renderLeftPanel(); scheduleOverlay(); break;
     case 'remove-mask': {
-      if (!sel || !sel.mask) break; pushHistory(); sel.mask = null; ui.maskCache.clear(); markChanged({ message: `Mask removed from ${sel.name}` }); renderLeftPanel(); break;
+      if (!sel || !sel.mask) break; pushHistory(); sel.mask = null; ui.maskCache.clear(); markChanged({ operation: 'mask_edit', label: `Mask removed from ${sel.name}`, message: `Mask removed from ${sel.name}` }); renderLeftPanel(); break;
     }
     case 'edit-mask': ui.tool = 'brush'; ui.tab = 'masks'; ensureBrushAllowed(); renderAll(); break;
     case 'add-adjustment': {
       pushHistory(); const n = state.layers.filter(l => l.type === 'adjustment' && !l.reference_asset && l.id !== 'base').length + 1;
       const layer = { id: uid('l_'), type: 'adjustment', name: `Adjustment ${n}`, visible: true, opacity: 1.0, blend_mode: 'normal', mask: null, adjustments: { ...META.adjustments.reduce((o, s) => (o[s.key] = s.default, o), {}), tone_curve: 'linear' }, reference_asset: null };
-      state.layers.push(layer); state.selected_layer = layer.id; ui.tab = 'adjust'; markChanged({ message: 'Adjustment layer added — edit the sliders, then add a mask if you want it local.' }); renderAll();
+      state.layers.push(layer); state.selected_layer = layer.id; ui.tab = 'adjust'; markChanged({ operation: 'layer_add', label: 'Adjustment layer added', message: 'Adjustment layer added — edit the sliders, then add a mask if you want it local.' }); renderAll();
       break;
     }
     case 'duplicate-layer': {
       const src = state.layers.find(l => l.id === (el.dataset.layer || sel?.id)); if (!src) break;
       pushHistory(); const idx = state.layers.findIndex(l => l.id === src.id); const copy = clone(src); copy.id = src.id === 'base' ? uid('l_') : uid('l_');
       copy.name = src.id === 'base' ? 'Base Grade copy' : `${src.name} copy`; copy.mask = src.mask || null; if (src.id === 'base') copy.id = uid('l_');
-      state.layers.splice(idx + 1, 0, copy); state.selected_layer = copy.id; markChanged({ message: `${copy.name} created` }); renderAll(); break;
+      state.layers.splice(idx + 1, 0, copy); state.selected_layer = copy.id; markChanged({ operation: 'layer_add', label: `${copy.name} created`, message: `${copy.name} created` }); renderAll(); break;
     }
     case 'delete-layer': {
       const id = el.dataset.layer || sel?.id; const layer = state.layers.find(l => l.id === id); if (!layer) break;
       if (layer.id === 'base') { toast('The Base Grade keeps its name and cannot be deleted — use Reset instead.', 'info'); break; }
       pushHistory(); const idx = state.layers.findIndex(l => l.id === id); state.layers.splice(idx, 1); state.selected_layer = state.layers[Math.max(0, idx - 1)]?.id || state.layers[0].id;
       if (id === 'auto_enhance') delete state.auto_enhance;
-      markChanged({ message: `${layer.name} removed — undo is available` }); renderAll(); break;
+      markChanged({ operation: 'layer_delete', label: `${layer.name} removed`, message: `${layer.name} removed — undo is available` }); renderAll(); break;
     }
     case 'move-up': case 'move-down': {
       if (!sel) break; const i = state.layers.findIndex(l => l.id === sel.id); const j = action === 'move-up' ? i + 1 : i - 1;
-      if (j < 0 || j >= state.layers.length) break; pushHistory(); [state.layers[i], state.layers[j]] = [state.layers[j], state.layers[i]]; markChanged({ message: 'Layer order updated' }); renderLeftPanel(); break;
+      if (j < 0 || j >= state.layers.length) break; pushHistory(); [state.layers[i], state.layers[j]] = [state.layers[j], state.layers[i]]; markChanged({ operation: 'layer_reorder', label: 'Layer order updated', message: 'Layer order updated' }); renderLeftPanel(); break;
     }
     case 'add-overlay': els.fileOverlay.click(); break;
     case 'add-reference': case 'upload-reference': ui.tab = 'reference'; renderLeftPanel(); els.fileRef.click(); break;
@@ -924,7 +1032,7 @@ function reorderLayers(dragId, targetId, after) {
   if (next.length !== state.layers.length || next.every((l, i) => l.id === state.layers[i].id)) return;
   pushHistory();
   state.layers = next;
-  markChanged({ message: `${moving.name} moved in the stack` });
+  markChanged({ operation: 'layer_reorder', label: `${moving.name} moved in the stack`, message: `${moving.name} moved in the stack` });
   renderAll();
 }
 function ensureBrushAllowed() {
@@ -956,7 +1064,10 @@ function onPanelInput(ev) {
   if (el.matches('[data-ae]')) { onAeInput(ev); return; }
   if (el.matches('input[type="range"][data-adj]')) {
     const key = el.dataset.adj; const sel = selectedLayer(); if (!sel || sel.type !== 'adjustment') return;
-    if (ui.activeSlider !== key) { pushHistory(); ui.activeSlider = key; }
+    if (ui.activeSlider !== key) {
+      pushHistory(); ui.activeSlider = key;
+      beginEdit('adjustment', `${specFor(key)?.label || key.replace(/_/g, ' ')} adjusted`);
+    }
     sel.adjustments[key] = Number(el.value);
     const row = el.closest('.slider-row'); if (row) { row.classList.add('modified'); liveOutputFor(el, el.value); }
     scheduleSync(55); scheduleOverlay();
@@ -966,7 +1077,11 @@ function onPanelInput(ev) {
   }
   if (el.matches('input[type="range"][data-prop]')) {
     const key = el.dataset.prop; const sel = selectedLayer(); if (!sel) return;
-    if (ui.activeProp !== key) { pushHistory(); ui.activeProp = key; }
+    if (ui.activeProp !== key) {
+      pushHistory(); ui.activeProp = key;
+      beginEdit(key.startsWith('sky_') ? 'sky_replace' : 'adjustment',
+        key === 'opacity' ? `${sel.name} opacity adjusted` : `${sel.name} adjusted`);
+    }
     if (key === 'opacity') sel.opacity = clamp(Number(el.value) / 100, 0, 1);
     else if (key === 'sky_strength') sel.sky_strength = Number(el.value);
     else if (key === 'sky_feather') sel.sky_feather = Number(el.value);
@@ -978,16 +1093,17 @@ function onPanelInput(ev) {
     return;
   }
   if (el.matches('input[type="checkbox"][data-prop-check]')) {
-    const sel = selectedLayer(); if (!sel) return; pushHistory(); if (el.dataset.propCheck === 'sky_flip') sel.sky_flip = el.checked; markChanged({}); return;
+    const sel = selectedLayer(); if (!sel) return; pushHistory(); if (el.dataset.propCheck === 'sky_flip') sel.sky_flip = el.checked;
+    markChanged({ operation: 'sky_replace', label: `${sel.name} flipped` }); return;
   }
   if (el.matches('input[type="checkbox"][data-ui-check]')) {
     const key = el.dataset.uiCheck; ui[key] = el.checked; return;
   }
   if (el.matches('select[data-adj="tone_curve"]')) {
-    const sel = selectedLayer(); if (!sel) return; pushHistory(); sel.adjustments.tone_curve = el.value; markChanged({ message: `Tone curve: ${el.options[el.selectedIndex].text}` }); renderLeftPanel(); return;
+    const sel = selectedLayer(); if (!sel) return; pushHistory(); sel.adjustments.tone_curve = el.value; markChanged({ operation: 'adjustment', label: `Tone curve: ${el.options[el.selectedIndex].text}` }); renderLeftPanel(); return;
   }
   if (el.matches('select[data-prop="blend_mode"]')) {
-    const sel = selectedLayer(); if (!sel) return; pushHistory(); sel.blend_mode = el.value; markChanged({ message: `Blend mode: ${el.options[el.selectedIndex].text}` }); return;
+    const sel = selectedLayer(); if (!sel) return; pushHistory(); sel.blend_mode = el.value; markChanged({ operation: 'adjustment', label: `Blend mode: ${el.options[el.selectedIndex].text}` }); return;
   }
 }
 function onPanelChange(ev) {
@@ -995,20 +1111,21 @@ function onPanelChange(ev) {
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
   if (el.matches('[data-ae], [data-ae-check]')) { onAeChange(ev); return; }
   if (el.matches('input[data-adj]') && el.type === 'range') {
-    ui.activeSlider = null; scheduleSync(0);
+    ui.activeSlider = null;
+    finalizeActiveEdit();
     const sel = selectedLayer();
     if (sel && sel.id === 'auto_enhance') { if (els.leftPanel) ui.keepPanelScroll = els.leftPanel.scrollTop; renderAll(); }
   }
-  else if (el.matches('input[data-prop]') && el.type === 'range') { ui.activeProp = null; scheduleSync(0); }
+  else if (el.matches('input[data-prop]') && el.type === 'range') { ui.activeProp = null; finalizeActiveEdit(); }
   else if (el.id === 'layer-name-input') {
-    const sel = selectedLayer(); if (!sel) return; const v = el.value.trim() || sel.name; if (v !== sel.name) { pushHistory(); sel.name = v; markChanged({ message: 'Layer renamed' }); renderLeftPanel(); }
+    const sel = selectedLayer(); if (!sel) return; const v = el.value.trim() || sel.name; if (v !== sel.name) { pushHistory(); sel.name = v; markChanged({ operation: 'adjustment', label: 'Layer renamed' }); renderLeftPanel(); }
   }
 }
 function onPanelDblClick(ev) {
   const lab = ev.target.closest('[data-reset-adj]'); if (!lab) return;
   const key = lab.dataset.resetAdj; const sel = selectedLayer(); if (!sel || sel.type !== 'adjustment') return;
   const def = defaultFor(key); if (Math.abs(Number(sel.adjustments?.[key] ?? def) - def) < 1e-9) return;
-  pushHistory(); sel.adjustments[key] = def; markChanged({ message: `${lab.textContent} reset` }); renderAll();
+  pushHistory(); sel.adjustments[key] = def; markChanged({ operation: 'adjustment', label: `${lab.textContent} reset`, message: `${lab.textContent} reset` }); renderAll();
 }
 
 let previewTimer = null;
@@ -1018,6 +1135,7 @@ function scheduleOverlay() { if (previewTimer) return; previewTimer = requestAni
 async function runAutoMask(kind, el, box = null) {
   if (!state) return; const sel = selectedLayer(); if (!sel) return;
   if (kind === 'object' && !box) return;
+  if (!(await prepareServerAction())) return;
   pushHistory();
   try {
     setBusy(el, true); setStatus(`Building ${kind} mask…`); setCalmMessage('Selecting carefully. Nothing is applied until the mask settles.');
@@ -1050,12 +1168,13 @@ async function applyPreset(presetId) {
   const defs = META.adjustments.reduce((o, s) => (o[s.key] = s.default, o), {}); defs.tone_curve = 'linear';
   target.adjustments = { ...defs, ...preset.values };
   state.selected_layer = target.id; ui.tab = 'adjust'; ui.activeSlider = null;
-  markChanged({ message: `Look applied: ${preset.name}` }); renderAll();
+  markChanged({ operation: 'preset', label: `Look applied: ${preset.name}`, message: `Look applied: ${preset.name}` }); renderAll();
   toast(preset.id === 'original' ? 'Back to the clean original grade.' : `${preset.name} applied — sliders are ready to refine.`, 'success');
   setCalmMessage('A starting point, not a cage. Nudge any slider until it feels like yours.');
   if (preset.id === 'original') await runSync();
 }
 async function applySky(skyId) {
+  if (!(await prepareServerAction())) return;
   pushHistory();
   try {
     setStatus('Building sky mask and blending sky…'); setLoading(true, 'Blending sky…');
@@ -1068,7 +1187,9 @@ async function applySky(skyId) {
   finally { setLoading(false); scheduleOverlay(); }
 }
 async function uploadSkyFile(file) {
-  if (!file) return; pushHistory();
+  if (!file) return;
+  if (!(await prepareServerAction())) return;
+  pushHistory();
   try {
     setLoading(true, 'Reading sky photo…'); const fd = new FormData(); fd.append('file', file); fd.append('strength', String(ui.skyStrength)); fd.append('feather', String(ui.skyFeather)); fd.append('flip', String(ui.skyFlip));
     const res = await api(`/api/projects/${pid()}/sky/upload`, { method: 'POST', body: fd });
@@ -1078,7 +1199,10 @@ async function uploadSkyFile(file) {
   } catch (e) { popHistory(); toast(`Sky upload failed: ${e.message}`, 'error'); } finally { setLoading(false); scheduleOverlay(); }
 }
 async function uploadReferenceFile(file) {
-  if (!file) return; const before = state ? snapshot() : null; if (state) pushHistory();
+  if (!file) return;
+  const before = state ? snapshot() : null;
+  if (!(await prepareServerAction())) return;
+  if (state) pushHistory();
   try {
     setLoading(true, 'Reading reference photo…');
     if (!state) { toast('Open a photo first, then add a reference.', 'info'); setLoading(false); return; }
@@ -1090,7 +1214,9 @@ async function uploadReferenceFile(file) {
   } catch (e) { if (state) popHistory(); toast(`Reference failed: ${e.message}`, 'error'); } finally { setLoading(false); }
 }
 async function uploadOverlayFile(file) {
-  if (!file || !state) return; pushHistory();
+  if (!file || !state) return;
+  if (!(await prepareServerAction())) return;
+  pushHistory();
   try {
     const fd = new FormData(); fd.append('file', file);
     const doc = await api(`/api/projects/${pid()}/overlay`, { method: 'POST', body: fd });
@@ -1635,6 +1761,432 @@ function onScopeChange(ev) {
   }
 }
 
+
+/* ------------------------------------------------------------------ persistent history panel (v1.3) */
+const HISTORY_OP_LABELS = {
+  import: 'Import', history_started: 'Migration baseline', adjustment: 'Adjustment', preset: 'Preset',
+  auto_enhance: 'Auto Enhance', layer_add: 'Layer added', layer_delete: 'Layer deleted',
+  layer_reorder: 'Layer reorder', mask_create: 'Mask created', mask_edit: 'Mask edit', sky_replace: 'Sky replacement',
+  reference_match: 'Reference match', overlay_add: 'Overlay', retouch: 'Retouch', crop: 'Crop', rotate: 'Rotate',
+  flip: 'Flip', white_balance_pick: 'White-balance picker', undo: 'Undo', redo: 'Redo',
+  revision_restore: 'Revision restore', snapshot_restore: 'Snapshot restore', recovery: 'Recovery', other: 'Edit',
+};
+function historyOpLabel(op) { return HISTORY_OP_LABELS[op] || 'Edit'; }
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+function fmtHistoryTime(iso) {
+  if (!iso) return '-';
+  try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+  catch (_) { return iso; }
+}
+function historyHeadId() { return state?._history?.head_revision_id || null; }
+function renderHistoryCard() {
+  const el = els.historyCard; if (!el) return;
+  if (!state) {
+    el.innerHTML = `<div class="card-head"><h3>History</h3><span class="badge-soft">v1.3</span></div><p class="history-card-copy">Open a photo to view its persistent revisions and named snapshots.</p>`;
+    return;
+  }
+  const head = historyHeadId();
+  const snapTotal = ui.historySnapshots?.total;
+  el.innerHTML = `<div class="card-head"><h3>History</h3><button class="btn soft sm" type="button" data-action="history-open" aria-label="Open revision history and named snapshots">${icon('clock', 13)} Open</button></div>
+    <p class="history-card-copy">Persistent, non-destructive revisions stay available after reload. Restoring never deletes later history.</p>
+    <div class="history-card-meta"><span class="badge-soft" title="${esc(head || '')}">${head ? 'Current ' + esc(head.slice(0, 10)) : 'Local history'}</span>${typeof snapTotal === 'number' ? `<span class="history-meta-note">${snapTotal} snapshot${snapTotal === 1 ? '' : 's'}</span>` : '<span class="history-meta-note">Named snapshots</span>'}</div>`;
+}
+function closeModalRoot({ restoreFocus = true } = {}) {
+  if (!els.modalRoot) return;
+  els.modalRoot.classList.add('hidden'); els.modalRoot.innerHTML = ''; els.modalRoot.onclick = null;
+  els.modalRoot.removeAttribute('aria-label'); delete els.modalRoot.dataset.kind;
+  ui.modalKind = null; ui.historyModalOpen = false;
+  if (restoreFocus && ui.modalReturnFocus && document.contains(ui.modalReturnFocus)) {
+    try { ui.modalReturnFocus.focus({ preventScroll: true }); } catch (_) {}
+    ui.modalReturnFocus = null;
+  } else if (restoreFocus) ui.modalReturnFocus = null;
+}
+function historyUsageHtml(ret) {
+  if (!ret) return '';
+  const pct = ret.budget_bytes > 0 ? Math.min(100, Math.round(ret.usage_bytes / ret.budget_bytes * 100)) : 0;
+  return `<div class="history-usage ${ret.over_budget ? 'over' : ''}">
+    <div class="history-usage-row"><span>${fmtBytes(ret.usage_bytes)} of ${fmtBytes(ret.budget_bytes)} used</span><span>keep ${ret.max_unpinned_revisions} unpinned · max ${ret.max_named_snapshots} snapshots</span></div>
+    <div class="history-meter" role="meter" aria-label="History storage usage" aria-valuemin="0" aria-valuemax="${ret.budget_bytes}" aria-valuenow="${Math.min(ret.usage_bytes, ret.budget_bytes)}"><i style="width:${pct}%"></i></div>
+    ${ret.over_budget ? '<p class="history-warning" role="alert">History storage is over budget. Named snapshots and the current state were kept; delete snapshots or raise the budget before adding more revisions.</p>' : ''}
+  </div>`;
+}
+function historyRevisionRow(rev, snapNames) {
+  const names = rev.snapshot_names || [];
+  const selected = ui.historySelected === rev.revision_id;
+  const unavailable = rev.snapshot_available === false;
+  return `<article class="history-row ${rev.is_head ? 'current' : ''} ${selected ? 'selected' : ''}" data-rev="${esc(rev.revision_id)}">
+    <button class="history-main" type="button" data-action="history-select" data-rev="${esc(rev.revision_id)}" aria-pressed="${selected}" aria-label="Inspect revision ${esc(rev.label)}, ${esc(historyOpLabel(rev.operation))}, ${esc(fmtHistoryTime(rev.created_at))}">
+      <span class="history-line"><b>${esc(rev.label)}</b>${rev.is_head ? '<span class="history-current">Current</span>' : ''}${names.length ? `<span class="history-pin">${icon('star', 11)} ${esc(names[0])}${names.length > 1 ? ` +${names.length - 1}` : ''}</span>` : ''}${rev.finalized === false ? '<span class="history-draft">In progress</span>' : ''}</span>
+      <span class="history-sub">${esc(historyOpLabel(rev.operation))} · ${esc(fmtHistoryTime(rev.created_at))} · rev ${esc(String(rev.sequence).padStart(3, '0'))}${unavailable ? ' · snapshot unavailable' : ''}${rev.truncated_before ? ' · earlier history pruned' : ''}</span>
+    </button>
+    <button class="btn ghost sm history-restore-btn" type="button" data-action="history-restore" data-rev="${esc(rev.revision_id)}" data-label="${esc(rev.label)}" ${rev.is_head || unavailable ? 'disabled' : ''} aria-label="Restore revision ${esc(rev.label)}">${icon('restore', 13)} Restore</button>
+  </article>`;
+}
+function historyDetailHtml() {
+  const d = ui.historyDetail; if (!d) return '';
+  if (d.error && !d.revision) return `<div class="history-detail error" role="alert">${esc(ui.historyError || d.error)}</div>`;
+  const rev = d.revision || {};
+  return `<div class="history-detail" aria-live="polite">
+    <div class="history-detail-head"><b>${esc(rev.label || 'Revision')}</b><span class="badge-soft">${esc(historyOpLabel(rev.operation || 'other'))}</span></div>
+    <dl class="history-detail-grid">
+      <div><dt>Created</dt><dd>${esc(fmtHistoryTime(rev.created_at))}</dd></div>
+      <div><dt>Sequence</dt><dd>#${esc(String(rev.sequence || '-'))}</dd></div>
+      <div><dt>Revision</dt><dd class="mono">${esc(rev.revision_id || '-')}</dd></div>
+      <div><dt>Parent</dt><dd class="mono">${esc(rev.parent_revision_id || 'None')}</dd></div>
+      <div><dt>Assets</dt><dd>${(rev.asset_refs || []).length}</dd></div>
+      <div><dt>Masks</dt><dd>${(rev.mask_refs || []).length}</dd></div>
+    </dl>
+    ${d.available === false ? `<p class="history-warning" role="alert">Unavailable: ${esc(d.error || 'snapshot is missing or corrupt')}</p>` : ''}
+    ${d.dependency_error ? `<p class="history-warning" role="alert">${esc(d.dependency_error)}</p>` : ''}
+    ${rev.restored_from_revision_id ? `<p class="history-meta-note">Restored from <span class="mono">${esc(rev.restored_from_revision_id)}</span></p>` : ''}
+  </div>`;
+}
+function renderHistoryModal() {
+  if (ui.modalKind !== 'history') return;
+  const root = els.modalRoot;
+  root.classList.remove('hidden'); root.dataset.kind = 'history';
+  root.setAttribute('aria-label', 'Revision history and named snapshots');
+  const data = ui.historyData, snaps = ui.historySnapshots;
+  const loading = ui.historyLoading && !data;
+  let timeline = '';
+  if (ui.historyError) {
+    timeline = `<div class="history-error" role="alert">${esc(ui.historyError)}<button class="btn soft sm" type="button" data-action="history-refresh">Try again</button></div>`;
+  } else if (loading) {
+    timeline = `<div class="history-loading" role="status">${icon('clock', 16)} Loading persistent revisions.</div>`;
+  } else if (data) {
+    const revs = data.revisions || [];
+    timeline = revs.length ? revs.map(r => historyRevisionRow(r)).join('') : '<div class="pop-empty">No revisions recorded yet.</div>';
+    if (ui.historyHasMore) timeline += `<button class="btn soft sm history-more" type="button" data-action="history-more">Load older revisions</button>`;
+  }
+  const snapshotRows = snaps?.snapshots?.length ? snaps.snapshots.map(s => `<article class="snapshot-row" data-snapshot="${esc(s.snapshot_id)}">
+      <div class="snapshot-main"><b>${esc(s.name)}</b><small>Pinned ${esc(fmtHistoryTime(s.created_at))} · rev ${esc((s.revision_id || '').slice(0, 12))}</small></div>
+      <div class="snapshot-actions">
+        <button class="btn ghost sm" type="button" data-action="snapshot-restore" data-snapshot="${esc(s.snapshot_id)}" data-label="${esc(s.name)}" aria-label="Restore named snapshot ${esc(s.name)}">${icon('restore', 13)} Restore</button>
+        <button class="btn ghost sm" type="button" data-action="snapshot-rename" data-snapshot="${esc(s.snapshot_id)}" data-name="${esc(s.name)}" aria-label="Rename named snapshot ${esc(s.name)}">Rename</button>
+        <button class="btn quiet sm danger" type="button" data-action="snapshot-delete" data-snapshot="${esc(s.snapshot_id)}" data-name="${esc(s.name)}" aria-label="Delete named snapshot ${esc(s.name)}">${icon('trash', 13)} Delete</button>
+      </div>
+    </article>`).join('') : '<div class="pop-empty">No named snapshots yet. Save important editing states as permanent bookmarks.</div>';
+  const issues = data?.recovery?.issues || [];
+  root.innerHTML = `<div class="modal-card wide history-modal" role="document">
+    <div class="modal-head"><div><p class="panel-kicker">Saved on this device</p><h2>History</h2><p>Timeline of immutable project revisions. Restoring a revision creates a new change and keeps later history.</p></div><button class="icon-btn" id="history-close" type="button" data-action="history-close" aria-label="Close history">${icon('x', 18)}</button></div>
+    <div class="modal-body history-body">
+      ${data ? historyUsageHtml(data.retention) : ''}
+      ${issues.length ? `<div class="history-warning" role="status"><b>History recovery notice:</b> ${issues.map(esc).join(' · ')}</div>` : ''}
+      <div class="history-columns">
+        <section class="history-section" aria-labelledby="history-timeline-title">
+          <div class="history-section-head"><h3 id="history-timeline-title">Revision timeline</h3><span class="history-count">${data ? esc(String(data.total)) : '…'} saved</span></div>
+          ${historyDetailHtml()}
+          <div class="history-list" role="list" aria-label="Revisions newest first">${timeline}</div>
+        </section>
+        <section class="history-section history-snapshots" aria-labelledby="history-snapshots-title">
+          <div class="history-section-head"><h3 id="history-snapshots-title">Named snapshots</h3><button class="btn soft sm" type="button" data-action="snapshot-create" ${state ? '' : 'disabled'}>${icon('star', 13)} New snapshot</button></div>
+          <p class="history-offline-note">Snapshots pin a revision without copying the photo. Renaming or deleting a checkpoint never removes image assets.</p>
+          <div class="snapshot-list">${snapshotRows}</div>
+        </section>
+      </div>
+    </div>
+    <div class="modal-foot"><span class="history-foot-note">${data ? esc(`${data.retention.max_unpinned_revisions} recent revisions retained automatically · named snapshots are never pruned silently`) : ''}</span><button class="btn primary" type="button" data-action="history-close">Close</button></div>
+  </div>`;
+  // Avoid rebuilding while the user is interacting if a snapshot list is mid-update.
+}
+async function openHistoryModal({ keepReturnFocus = false } = {}) {
+  if (!state) { toast('Open a photo first to view its history.', 'info'); return; }
+  if (!ui.modalReturnFocus) ui.modalReturnFocus = document.activeElement;
+  await flushSync();
+  if (!state) return;
+  if (pendingSync || els.saveState?.dataset.state === 'error') {
+    toast('Pending edits could not be saved. Resolve the save error before opening history.', 'error');
+    if (!ui.modalKind) ui.modalReturnFocus = null;
+    return;
+  }
+  ui.historyModalOpen = true; ui.modalKind = 'history'; ui.historyLoading = true; ui.historyError = '';
+  ui.historySelected = null; ui.historyDetail = null; ui.historyData = null; ui.historySnapshots = null;
+  renderHistoryModal();
+  try { $('#history-close')?.focus({ preventScroll: true }); } catch (_) {}
+  const pid = state.id;
+  try {
+    const [hist, snaps] = await Promise.all([
+      api(`/api/projects/${pid}/history?limit=50&offset=0`),
+      api(`/api/projects/${pid}/snapshots`),
+    ]);
+    if (!state || state.id !== pid || ui.modalKind !== 'history') return;
+    ui.historyData = hist; ui.historySnapshots = snaps; ui.historyLoading = false;
+    ui.historyOffset = hist.revisions.length; ui.historyHasMore = !!hist.has_more;
+    if (state._history && hist.head_revision_id) state._history.head_revision_id = hist.head_revision_id;
+    renderHistoryModal(); renderHistoryCard();
+  } catch (e) {
+    if (!state || state.id !== pid || ui.modalKind !== 'history') return;
+    ui.historyLoading = false; ui.historyError = e.message || 'Could not load history';
+    renderHistoryModal();
+  }
+}
+const DARK_THEMES = new Set(['blue-hour', 'slate-studio', 'midnight-contrast']);
+function openAboutModal() {
+  if (!META) return;
+  closePopovers();
+  ui.modalReturnFocus = els.btnHelp || document.activeElement;
+  ui.modalKind = 'about';
+  const root = els.modalRoot;
+  const dark = DARK_THEMES.has(document.documentElement.dataset.theme || 'rastergator');
+  const logoSrc = dark ? '/static/img/deveg-logo-light.png' : '/static/img/deveg-logo.png';
+  root.classList.remove('hidden'); root.dataset.kind = 'about';
+  root.setAttribute('aria-label', 'About RasterGator and credits');
+  root.innerHTML = `<div class="modal-card about-modal" role="document">
+    <div class="modal-head"><div><p class="panel-kicker">About</p><h2>RasterGator ${esc(META.version)}</h2><p>Calm, local-first photo editing. Your photos and history stay on this computer.</p></div><button class="icon-btn" id="about-close" type="button" data-action="about-close" aria-label="Close about">${icon('x', 18)}</button></div>
+    <div class="modal-body about-body">
+      <div class="about-intro">
+        <img class="about-app-icon" src="/static/img/rastergator.png" alt="" width="46" height="46">
+        <div><b>RasterGator</b><small>Version ${esc(META.version)} · local &amp; private</small></div>
+      </div>
+      <div class="about-credit-card">
+        <div class="about-credit-copy">
+          <p class="panel-kicker">Created by</p>
+          <h3>Designed &amp; developed by Deveg.</h3>
+          <p>Independent developer behind RasterGator's calm, capable photo workflow.</p>
+        </div>
+        <img class="about-deveg-logo" src="${logoSrc}" alt="Deveg" width="160" height="50" decoding="async">
+      </div>
+      <div class="about-facts">
+        <div class="about-fact">${icon('shield', 14)}<span>Non-destructive layers, masks and persistent history</span></div>
+        <div class="about-fact">${icon('leaf', 14)}<span>No accounts, cloud, telemetry or CDN dependencies</span></div>
+        <div class="about-fact">${icon('info', 14)}<span>MIT-licensed project · third-party notices included</span></div>
+      </div>
+    </div>
+    <div class="modal-foot"><span class="about-foot-note">RasterGator ${esc(META.version)} · Designed &amp; developed by Deveg.</span><button class="btn primary" type="button" data-action="about-close">Close</button></div>
+  </div>`;
+  try { $('#about-close')?.focus({ preventScroll: true }); } catch (_) {}
+}
+function onAboutClick(ev) {
+  const tr = ev.target.closest('[data-action]'); if (!tr) return;
+  const action = tr.dataset.action;
+  if (!action || !action.startsWith('about-')) return;
+  if (tr.disabled) return;
+  ev.preventDefault();
+  if (action === 'about-open') openAboutModal();
+  else if (action === 'about-close') closeModalRoot();
+}
+async function loadMoreHistory() {
+  if (!state || ui.historyLoading || !ui.historyHasMore) return;
+  ui.historyLoading = true;
+  const pid = state.id;
+  try {
+    const hist = await api(`/api/projects/${pid}/history?limit=50&offset=${ui.historyOffset}`);
+    if (!state || state.id !== pid || ui.modalKind !== 'history' || !ui.historyData) return;
+    const existing = new Set(ui.historyData.revisions.map(r => r.revision_id));
+    hist.revisions.forEach(r => { if (!existing.has(r.revision_id)) ui.historyData.revisions.push(r); });
+    ui.historyOffset += hist.revisions.length; ui.historyHasMore = !!hist.has_more;
+    ui.historyData.total = hist.total; ui.historyData.retention = hist.retention;
+    renderHistoryModal();
+  } catch (e) { toast(`Could not load older revisions: ${e.message}`, 'error'); }
+  finally { ui.historyLoading = false; }
+}
+async function selectHistoryRevision(revId) {
+  if (!state) return;
+  ui.historySelected = revId; ui.historyDetail = null;
+  renderHistoryModal();
+  try {
+    const d = await api(`/api/projects/${state.id}/history/${encodeURIComponent(revId)}`);
+    if (ui.modalKind === 'history' && ui.historySelected === revId) { ui.historyDetail = d; renderHistoryModal(); }
+  } catch (e) {
+    if (ui.modalKind === 'history' && ui.historySelected === revId) {
+      ui.historyDetail = { error: e.message || 'Revision unavailable' }; renderHistoryModal();
+    }
+  }
+}
+function openSnapshotDialog(mode, snapshot = null) {
+  if (!state) return;
+  if (!ui.modalReturnFocus) ui.modalReturnFocus = document.activeElement;
+  ui.modalKind = mode === 'rename' ? 'snapshot-rename' : 'snapshot-create';
+  const root = els.modalRoot;
+  root.classList.remove('hidden'); root.dataset.kind = ui.modalKind;
+  const title = mode === 'rename' ? 'Rename named snapshot' : 'Create named snapshot';
+  root.setAttribute('aria-label', title);
+  root.innerHTML = `<div class="modal-card snapshot-dialog" role="document">
+    <div class="modal-head"><div><h2>${title}</h2><p>${mode === 'rename' ? 'Only the snapshot label changes; the pinned revision stays untouched.' : 'Bookmark the current saved revision. You can restore it later without losing newer history.'}</p></div><button class="icon-btn" type="button" data-action="dialog-cancel" aria-label="Close dialog">${icon('x', 18)}</button></div>
+    <form id="snapshot-form" class="modal-body" novalidate>
+      <label class="field"><span>Snapshot name</span><input id="snapshot-name-input" class="text-input" type="text" maxlength="80" required autocomplete="off" value="${esc(snapshot?.name || '')}" aria-describedby="snapshot-name-help snapshot-name-error"></label>
+      <p id="snapshot-name-help" class="history-meta-note">Up to 80 characters. Duplicate names are allowed.</p>
+      <p id="snapshot-name-error" class="form-error" role="alert"></p>
+    </form>
+    <div class="modal-foot"><button class="btn quiet" type="button" data-action="dialog-cancel">Cancel</button><button class="btn primary" type="submit" form="snapshot-form" id="snapshot-save">${mode === 'rename' ? 'Save name' : 'Create snapshot'}</button></div>
+  </div>`;
+  const input = $('#snapshot-name-input');
+  const form = $('#snapshot-form');
+  const err = $('#snapshot-name-error');
+  const submit = async (ev) => {
+    ev?.preventDefault?.();
+    const name = (input?.value || '').replace(/\s+/g, ' ').trim();
+    if (!name) { err.textContent = 'Enter a non-empty snapshot name.'; input?.focus(); return; }
+    if (name.length > 80) { err.textContent = 'Snapshot names must be at most 80 characters.'; input?.focus(); return; }
+    if (ui.historyBusy) return; ui.historyBusy = true;
+    const saveBtn = $('#snapshot-save'); if (saveBtn) saveBtn.disabled = true;
+    err.textContent = '';
+    try {
+      if (mode === 'rename') {
+        await api(`/api/projects/${state.id}/snapshots/${encodeURIComponent(snapshot.snapshot_id)}`, { method: 'PATCH', body: { name } });
+        toast('Snapshot renamed.', 'success');
+      } else {
+        await flushSync();
+        if (pendingSync || els.saveState?.dataset.state === 'error') throw new Error('pending edits could not be saved');
+        const head = historyHeadId();
+        const res = await api(`/api/projects/${state.id}/snapshots`, { method: 'POST', body: { name, expected_head_revision_id: head || undefined } });
+        toast(`Named snapshot “${res.snapshot.name}” created.`, 'success');
+      }
+      ui.historyBusy = false;
+      closeModalRoot({ restoreFocus: false });
+      await openHistoryModal({ keepReturnFocus: true });
+    } catch (e) {
+      err.textContent = e.message || 'Could not save snapshot.';
+      ui.historyBusy = false; if (saveBtn) saveBtn.disabled = false;
+    }
+  };
+  form.onsubmit = submit;
+  input.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); submit(ev); } };
+  try { input.focus({ preventScroll: true }); if (snapshot && mode === 'rename') input.select(); } catch (_) {}
+}
+function openSnapshotDeleteDialog(snapshot) {
+  ui.modalKind = 'snapshot-delete';
+  const root = els.modalRoot;
+  root.classList.remove('hidden'); root.dataset.kind = ui.modalKind;
+  root.setAttribute('aria-label', `Delete named snapshot ${snapshot.name}`);
+  root.innerHTML = `<div class="modal-card snapshot-dialog" role="document">
+    <div class="modal-head"><div><h2>Delete named snapshot?</h2><p>“${esc(snapshot.name)}” will no longer be pinned. Its revision and image assets remain unless later retention removes it.</p></div><button class="icon-btn" type="button" data-action="dialog-cancel" aria-label="Close dialog">${icon('x', 18)}</button></div>
+    <div class="modal-foot"><button class="btn quiet" type="button" data-action="dialog-cancel" id="snapshot-delete-cancel">Cancel</button><button class="btn danger" type="button" data-action="snapshot-delete-confirm" data-snapshot="${esc(snapshot.snapshot_id)}" id="snapshot-delete-confirm">Delete snapshot</button></div>
+  </div>`;
+  try { $('#snapshot-delete-cancel')?.focus({ preventScroll: true }); } catch (_) {}
+}
+function openRestoreConfirmDialog({ kind, id, label }) {
+  ui.modalKind = 'restore-confirm';
+  const root = els.modalRoot;
+  root.classList.remove('hidden'); root.dataset.kind = ui.modalKind;
+  root.setAttribute('aria-label', 'Confirm restore');
+  const what = kind === 'snapshot' ? 'named snapshot' : 'revision';
+  root.innerHTML = `<div class="modal-card snapshot-dialog restore-dialog" role="document">
+    <div class="modal-head"><div><h2>Restore ${what}?</h2><p>Restore “${esc(label || 'revision')}”. This creates a new revision and keeps all newer history; you can undo the restoration.</p></div><button class="icon-btn" type="button" data-action="dialog-cancel" aria-label="Close dialog">${icon('x', 18)}</button></div>
+    <div class="modal-foot"><button class="btn quiet" type="button" data-action="dialog-cancel" id="restore-cancel">Cancel</button><button class="btn primary" type="button" data-action="restore-confirm" data-kind="${esc(kind)}" data-id="${esc(id)}" data-label="${esc(label || '')}" id="restore-confirm">${icon('restore', 14)} Restore</button></div>
+  </div>`;
+  try { $('#restore-cancel')?.focus({ preventScroll: true }); } catch (_) {}
+}
+async function performRestore({ kind, id, label }) {
+  if (!state || ui.historyBusy) return;
+  const startId = state.id;
+  ui.historyBusy = true; closeModalRoot({ restoreFocus: false });
+  try {
+    await flushSync();
+    if (!state || state.id !== startId) return;
+    if (pendingSync || els.saveState?.dataset.state === 'error') throw new Error('pending edits could not be saved');
+    const endpoint = kind === 'snapshot'
+      ? `/api/projects/${startId}/snapshots/${encodeURIComponent(id)}/restore`
+      : `/api/projects/${startId}/history/${encodeURIComponent(id)}/restore`;
+    const body = kind === 'snapshot' ? {} : { label: `Restored ${label || 'revision'}` };
+    setStatus(kind === 'snapshot' ? 'Restoring named snapshot.' : 'Restoring revision.');
+    const res = await api(endpoint, { method: 'POST', body });
+    if (!state || state.id !== startId) return;
+    if (res.changed) {
+      pushHistory();
+      adoptDoc(res.project, { preserveView: false });
+      invalidateViewCaches(true); ui.maskCache.clear(); ui.tool = 'select';
+      renderAll(); setSaveState('saved');
+      await Promise.all([loadPreview(), loadHistogram()]);
+      scheduleScopes(0);
+      setStatus(`Restored ${label || 'revision'}`);
+      setCalmMessage('Restored. Later history was kept - Undo returns to the previous state.');
+      toast('Restored as a new change. Later revisions are still in history.', 'success');
+    } else {
+      adoptDoc(res.project, { preserveView: true }); setSaveState('saved'); renderAll();
+      toast('That revision is already the current state.', 'info');
+    }
+    renderHistoryCard();
+    ui.historyBusy = false;
+    await openHistoryModal({ keepReturnFocus: true });
+  } catch (e) {
+    ui.historyBusy = false;
+    if (state && state.id === startId) {
+      setSaveState(pendingSync ? 'saving' : (els.saveState?.dataset.state === 'saving' ? 'saved' : els.saveState?.dataset.state || 'saved'));
+      renderAll();
+      toast(`Restore failed: ${e.message}`, 'error');
+      openHistoryModal({ keepReturnFocus: true });
+    }
+  }
+}
+async function restorePreviousRevisionCommand() {
+  if (!state) return;
+  await flushSync();
+  if (!state || pendingSync || els.saveState?.dataset.state === 'error') { toast('Pending edits could not be saved before restoring.', 'error'); return; }
+  try {
+    const hist = await api(`/api/projects/${state.id}/history?limit=2&offset=0`);
+    const prev = (hist.revisions || []).find(r => !r.is_head && r.sequence === hist.revisions[1]?.sequence) || (hist.revisions || [])[1];
+    if (!prev) { toast('There is no earlier saved revision yet.', 'info'); return; }
+    if (!prev.snapshot_available) { toast('The previous revision snapshot is unavailable.', 'error'); return; }
+    openRestoreConfirmDialog({ kind: 'revision', id: prev.revision_id, label: prev.label });
+  } catch (e) { toast(`Could not find the previous revision: ${e.message}`, 'error'); }
+}
+async function onHistoryClick(ev) {
+  const tr = ev.target.closest('[data-action]'); if (!tr) return;
+  const action = tr.dataset.action;
+  if (!action || !(action.startsWith('history-') || action.startsWith('snapshot-') || action.startsWith('restore-') || action === 'dialog-cancel')) return;
+  if (tr.disabled) return;
+  if (action === 'dialog-cancel') { ev.preventDefault(); closeModalRoot(); return; }
+  if (action === 'history-open') { ev.preventDefault(); await openHistoryModal(); return; }
+  if (action === 'history-close') { ev.preventDefault(); closeModalRoot(); return; }
+  if (action === 'history-refresh') { ev.preventDefault(); await openHistoryModal({ keepReturnFocus: true }); return; }
+  if (action === 'history-select') { ev.preventDefault(); await selectHistoryRevision(tr.dataset.rev); return; }
+  if (action === 'history-more') { ev.preventDefault(); await loadMoreHistory(); return; }
+  if (action === 'history-restore') {
+    ev.preventDefault();
+    openRestoreConfirmDialog({ kind: 'revision', id: tr.dataset.rev, label: tr.dataset.label });
+    return;
+  }
+  if (action === 'snapshot-create') {
+    ev.preventDefault();
+    openSnapshotDialog('create');
+    return;
+  }
+  if (action === 'snapshot-rename') {
+    ev.preventDefault();
+    const snap = (ui.historySnapshots?.snapshots || []).find(s => s.snapshot_id === tr.dataset.snapshot);
+    openSnapshotDialog('rename', snap || { snapshot_id: tr.dataset.snapshot, name: tr.dataset.name || '' });
+    return;
+  }
+  if (action === 'snapshot-restore') {
+    ev.preventDefault();
+    openRestoreConfirmDialog({ kind: 'snapshot', id: tr.dataset.snapshot, label: tr.dataset.label });
+    return;
+  }
+  if (action === 'snapshot-delete') {
+    ev.preventDefault();
+    const snap = (ui.historySnapshots?.snapshots || []).find(s => s.snapshot_id === tr.dataset.snapshot);
+    openSnapshotDeleteDialog(snap || { snapshot_id: tr.dataset.snapshot, name: tr.dataset.name || 'snapshot' });
+    return;
+  }
+  if (action === 'snapshot-delete-confirm') {
+    ev.preventDefault();
+    const sid = tr.dataset.snapshot, startId = state?.id; if (!startId) return;
+    try {
+      await api(`/api/projects/${startId}/snapshots/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+      toast('Snapshot deleted. Its revision and assets were kept.', 'info');
+      closeModalRoot({ restoreFocus: false });
+      ui.modalKind = 'history';
+      await openHistoryModal({ keepReturnFocus: true });
+    } catch (e) { toast(`Could not delete snapshot: ${e.message}`, 'error'); }
+    return;
+  }
+  if (action === 'restore-confirm') {
+    ev.preventDefault();
+    await performRestore({ kind: tr.dataset.kind, id: tr.dataset.id, label: tr.dataset.label });
+  }
+}
+function focusablesInModal() {
+  if (!els.modalRoot) return [];
+  return $$('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', els.modalRoot)
+    .filter(el => el.offsetParent !== null || el === document.activeElement);
+}
+
 /* ------------------------------------------------------------------ stage drawing */
 function dpr() { return Math.min(2, window.devicePixelRatio || 1); }
 function fitSizeCanvases() {
@@ -1952,6 +2504,7 @@ function onStageLeave() { if (ui.cursor) { ui.cursor = null; scheduleOverlay(); 
 
 async function submitBrush(strokes) {
   const sel = selectedLayer(); if (!sel) return;
+  if (!(await prepareServerAction())) return;
   pushHistory();
   try {
     setStatus('Painting mask…');
@@ -1962,6 +2515,7 @@ async function submitBrush(strokes) {
   } catch (e) { popHistory(); toast(`Brush failed: ${e.message}`, 'error'); }
 }
 async function submitRetouch(strokes) {
+  if (!(await prepareServerAction())) return;
   pushHistory();
   try {
     setStatus('Healing a safe copy…'); setCalmMessage('Healing on a copy. If it is not right, undo brings the photo straight back.');
@@ -2031,7 +2585,12 @@ function buildHelpPopover() {
       <div class="help-row"><span>Retouch</span><span>OpenCV inpainting on a safe copy</span></div>
       <div class="help-row"><span>Privacy</span><span>no uploads, no accounts, no telemetry</span></div>
     </div>
-    <div class="help-section"><h4>Calm by design</h4><p style="margin:0;font-size:11.8px;line-height:1.55;color:var(--muted)">One clear next step, forgiving undo, quiet autosave, restrained colour and reduced-motion support keep cognitive load low — especially when you are working against a clock.</p></div>`;
+    <div class="help-section"><h4>Calm by design</h4><p style="margin:0;font-size:11.8px;line-height:1.55;color:var(--muted)">One clear next step, forgiving undo, quiet autosave, restrained colour and reduced-motion support keep cognitive load low - especially when you are working against a clock.</p></div>
+    <button class="help-about-link" type="button" data-action="about-open" aria-label="About RasterGator and credits">
+      <span class="help-about-main">${icon('info', 16)}<span><b>About RasterGator &amp; credits</b><small>Version, local-first details and developer credit</small></span></span>
+      <span class="help-about-arrow">${icon('arrowRight', 14)}</span>
+    </button>
+`;
 }
 function nativeSummary() {
   const n = META?.native || {};
@@ -2106,6 +2665,11 @@ function commandCatalog() {
     add('edit-detect', 'Masks', 'Detect objects', 'Run YOLOv8n on-device detection', 'target', () => { openTab('masks'); setTimeout(() => { const b = $('button[data-action="detect-objects"]', els.leftPanel); if (b) b.click(); }, 80); }, 'yolo ai boxes find object');
     add('view-compare', 'View', ui.compare ? 'Exit before / after split' : 'Before / after split', 'Drag the centre handle · /', 'split', () => toggleCompare(), 'original compare');
     add('view-scopes', 'View', 'Show scopes', 'Luma waveform, RGB parade and Cb/Cr vectorscope', 'target', () => openScopesModal(), 'scopes waveform parade vectorscope colour monitor');
+    add('history-open', 'History', 'Open Revision History', 'Browse persistent revisions, recovery checkpoints and named snapshots', 'clock', () => openHistoryModal(), 'history revisions timeline restore checkpoint recovery persistent');
+    add('history-snapshot', 'History', 'Create Named Snapshot', 'Bookmark the current saved revision without duplicating image assets', 'star', () => openSnapshotDialog('create'), 'named snapshot bookmark pin save state');
+    if (state._history?.head_revision_id) {
+      add('history-restore-previous', 'History', 'Restore Previous Revision', 'Restore the saved revision before the current head', 'restore', () => restorePreviousRevisionCommand(), 'history previous undo restore revision');
+    }
     add('view-focus', 'View', ui.focus ? 'Leave Calm Focus' : 'Enter Calm Focus', 'Keep only the canvas and current tools · F', 'leaf', () => setFocus(!ui.focus), 'zen minimal hide panels');
     add('view-fit', 'View', 'Fit photo to screen', 'Reset zoom and pan · 0', 'fit', () => resetView(), 'zoom reset');
     add('view-motion', 'View', ui.reducedMotion ? 'Use normal motion' : 'Reduce motion', 'Minimise animations and transitions', 'leaf', () => setReducedMotion(!ui.reducedMotion), 'animation accessibility');
@@ -2119,6 +2683,7 @@ function commandCatalog() {
     toast(next ? 'New photos will be auto-enhanced on import.' : 'Auto Enhance on import is off. New photos open untouched.', 'info');
   }, 'auto enhance import new photos preference toggle', autoEnhanceOnImport() ? '#12B8B2' : '#8A94A6');
   add('help-open', 'Help', 'Show shortcuts & about', 'Keyboard reference and what is real under the hood', 'help', () => { togglePopover(els.popHelp, els.btnHelp); }, 'keys help about');
+  add('help-about', 'Help', 'About RasterGator & credits', 'Version, local-first details and developer credit', 'info', () => openAboutModal(), 'about credits deveg developer version license');
   return cmds;
 }
 
@@ -2239,12 +2804,22 @@ function onKeyDown(ev) {
   const mod = ev.ctrlKey || ev.metaKey;
   if (ev.key === 'Escape') {
     if (!els.palette.classList.contains('hidden')) { closePalette(); return; }
+    if (!els.modalRoot.classList.contains('hidden')) { ev.preventDefault(); closeModalRoot(); return; }
     closePopovers();
     if (ui.aePick) { toggleAePick(false); return; }
-    if (!els.modalRoot.classList.contains('hidden')) { els.modalRoot.classList.add('hidden'); els.modalRoot.innerHTML = ''; }
-    else if (window.innerWidth <= 760 && isDrawerOpen()) closeDrawer();
+    if (window.innerWidth <= 760 && isDrawerOpen()) closeDrawer();
     return;
   }
+  if (ev.key === 'Tab' && els.modalRoot && !els.modalRoot.classList.contains('hidden')) {
+    const f = focusablesInModal();
+    if (f.length) {
+      const first = f[0], last = f[f.length - 1], active = document.activeElement;
+      if (!els.modalRoot.contains(active)) { ev.preventDefault(); first.focus(); return; }
+      if (ev.shiftKey && active === first) { ev.preventDefault(); last.focus(); return; }
+      if (!ev.shiftKey && active === last) { ev.preventDefault(); first.focus(); return; }
+    }
+  }
+  if (els.modalRoot && !els.modalRoot.classList.contains('hidden')) return;
   if (mod && ev.key.toLowerCase() === 'k') {
     ev.preventDefault();
     if (els.palette.classList.contains('hidden')) openPalette(); else closePalette();
@@ -2316,7 +2891,7 @@ const ELEMENT_IDS = {
   chipDims: 'chip-dims', chipLayer: 'chip-layer', toolStatus: 'tool-status', zoomLabel: 'zoom-label', zoomOut: 'zoom-out', zoomIn: 'zoom-in', zoomFit: 'zoom-fit',
   factOriginal: 'fact-original', factCanvas: 'fact-canvas', factLayers: 'fact-layers',
   histCanvas: 'hist-canvas', histShadow: 'hist-shadow', histClip: 'hist-clip', histHigh: 'hist-high',
-  aeCard: 'ae-card', scopesCard: 'scopes-card', btnAutoEnhance: 'btn-auto-enhance', btnPrefs: 'btn-prefs', popPrefs: 'pop-prefs',
+  aeCard: 'ae-card', scopesCard: 'scopes-card', historyCard: 'history-card', btnAutoEnhance: 'btn-auto-enhance', btnPrefs: 'btn-prefs', popPrefs: 'pop-prefs',
   popRecent: 'pop-recent', popTheme: 'pop-theme', popHelp: 'pop-help', emptyRecents: 'empty-recents', emptyOpen: 'empty-open', emptyDemo: 'empty-demo',
   fileImport: 'file-import', fileSky: 'file-sky', fileRef: 'file-ref', fileOverlay: 'file-overlay',
   btnPalette: 'btn-palette', statusNative: 'status-native', palette: 'palette', paletteInput: 'palette-input', paletteList: 'palette-list', paletteIcon: 'palette-icon',
@@ -2412,6 +2987,8 @@ async function boot() {
   }
   document.addEventListener('click', onScopeClick);
   document.addEventListener('change', onScopeChange);
+  document.addEventListener('click', onHistoryClick);
+  document.addEventListener('click', onAboutClick);
   // Fluent-style drag-to-reorder for the layer stack (grip handle). Up/Down buttons remain for keyboard/touch.
   els.leftPanel.addEventListener('dragstart', (ev) => {
     const handle = ev.target.closest('[data-drag-layer]');
@@ -2484,8 +3061,14 @@ async function boot() {
   window.addEventListener('beforeunload', () => {
     if (!state || !pendingSync) return;
     try {
-      const body = JSON.stringify({ layers: state.layers, selected_layer: state.selected_layer, transform: state.transform, base_asset: state.base_asset, name: state.name, auto_enhance: state.auto_enhance ?? null });
-      fetch(`/api/projects/${pid()}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {});
+      const meta = pendingMeta || (activeEdit ? { operation: activeEdit.operation, label: activeEdit.label, operation_id: activeEdit.id, finalize: true } : { operation: 'adjustment', label: 'Project edited', operation_id: newOperationId(), finalize: true });
+      const body = JSON.stringify({
+        layers: state.layers, selected_layer: state.selected_layer, transform: state.transform,
+        base_asset: state.base_asset, name: state.name, auto_enhance: state.auto_enhance ?? null,
+        operation: meta.operation, label: meta.label, operation_id: meta.operation_id, finalize: true,
+        expected_head_revision_id: state._history?.head_revision_id || undefined,
+      });
+      fetch(`/api/projects/${pid()}`, { method: 'PUT', headers: { 'Content-Type': 'application/json', ...(state._history?.head_revision_id ? { 'X-RasterGator-Expected-Head': state._history.head_revision_id } : {}) }, body, keepalive: true }).catch(() => {});
     } catch (_) {}
   });
   if (window.ResizeObserver) new ResizeObserver(() => { fitSizeCanvases(); clampPan(stageMetrics(false)); drawAll(); }).observe(els.stage);
@@ -2515,7 +3098,8 @@ async function boot() {
 
   // tiny test / debugging hooks
   window.RasterGator = { getState: () => state, getUi: () => ui, openProject, createDemo, createFromFile, openExportModal, api, flushSync, toast,
-    applyAutoEnhance, removeAutoEnhance, openAutoAnalysisModal, toggleAePick, autoAePrefs };
+    applyAutoEnhance, removeAutoEnhance, openAutoAnalysisModal, toggleAePick, autoAePrefs, openHistoryModal, openSnapshotDialog,
+    restorePreviousRevisionCommand, getHistory: () => ui.historyData, getSnapshots: () => ui.historySnapshots };
 
   await refreshRecents(true);
   renderAll();

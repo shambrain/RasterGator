@@ -50,6 +50,12 @@ class StateUpdate(BaseModel):
     transform: Transform = Field(default_factory=Transform)
     base_asset: Optional[str] = None
     auto_enhance: Optional[dict[str, Any]] = None
+    # Optional revision metadata used by the persistent history client; older clients remain valid.
+    operation: Optional[str] = Field(default=None, max_length=48)
+    label: Optional[str] = Field(default=None, max_length=80)
+    operation_id: Optional[str] = Field(default=None, max_length=80)
+    finalize: bool = True
+    expected_head_revision_id: Optional[str] = Field(default=None, max_length=80)
 
 
 class AutoEnhancePreferences(BaseModel):
@@ -245,3 +251,156 @@ class BrushTestRequest(BaseModel):
 
 class DemoCreate(BaseModel):
     name: str = "Demo Valley"
+
+
+# --------------------------------------------------------------------------- persistent history / snapshots (v1.3)
+class HistoryRestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_head_revision_id: Optional[str] = Field(default=None, max_length=80)
+    label: Optional[str] = Field(default=None, max_length=80)
+
+
+class SnapshotCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=80)
+    expected_head_revision_id: Optional[str] = Field(default=None, max_length=80)
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, v: str) -> str:
+        txt = " ".join(str(v or "").split())
+        if not txt:
+            raise ValueError("Snapshot name is required")
+        return txt
+
+
+class SnapshotRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=80)
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, v: str) -> str:
+        txt = " ".join(str(v or "").split())
+        if not txt:
+            raise ValueError("Snapshot name is required")
+        return txt
+
+
+class SnapshotRestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_head_revision_id: Optional[str] = Field(default=None, max_length=80)
+    label: Optional[str] = Field(default=None, max_length=80)
+
+
+class HistoryRetentionInfo(BaseModel):
+    max_unpinned_revisions: int
+    max_named_snapshots: int
+    budget_bytes: int
+    usage_bytes: int
+    over_budget: bool
+
+
+class HistoryRecoveryInfo(BaseModel):
+    degraded: bool
+    issues: list[str] = Field(default_factory=list)
+    pending_transactions: int = 0
+
+
+class HistoryRevisionInfo(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    revision_id: str
+    sequence: int
+    parent_revision_id: Optional[str] = None
+    created_at: str
+    label: str
+    operation: str
+    state_hash: str
+    snapshot_file: str
+    snapshot_sha256: str
+    compressed_bytes: int
+    asset_refs: list[str] = Field(default_factory=list)
+    mask_refs: list[str] = Field(default_factory=list)
+    restored_from_revision_id: Optional[str] = None
+    operation_id: Optional[str] = None
+    snapshot_format_version: int = 1
+    finalized: bool = True
+    is_head: bool = False
+    pinned: bool = False
+    snapshot_ids: list[str] = Field(default_factory=list)
+    snapshot_names: list[str] = Field(default_factory=list)
+    snapshot_available: bool = True
+    truncated_before: bool = False
+
+
+class HistoryListResponse(BaseModel):
+    project_id: str
+    schema_version: int
+    head_revision_id: Optional[str] = None
+    total: int
+    limit: int
+    offset: int
+    next_offset: Optional[int] = None
+    has_more: bool
+    revisions: list[HistoryRevisionInfo]
+    snapshot_count: int
+    retention: HistoryRetentionInfo
+    recovery: HistoryRecoveryInfo
+
+
+class HistoryDetailResponse(BaseModel):
+    revision: HistoryRevisionInfo
+    available: bool
+    restorable: bool
+    error: Optional[str] = None
+    dependency_error: Optional[str] = None
+    snapshot_validation: dict[str, Any] = Field(default_factory=dict)
+    state: Optional[dict[str, Any]] = None
+
+
+class HistoryRestoreResponse(BaseModel):
+    project: dict[str, Any]
+    new_revision_id: Optional[str] = None
+    previous_revision_id: Optional[str] = None
+    restored_from_revision_id: str
+    changed: bool
+    validation: dict[str, Any] = Field(default_factory=dict)
+    recovery: HistoryRecoveryInfo
+    snapshot_id: Optional[str] = None
+
+
+class SnapshotInfo(BaseModel):
+    snapshot_id: str
+    name: str
+    created_at: str
+    updated_at: str
+    revision_id: str
+    revision: Optional[dict[str, Any]] = None
+    available: Optional[bool] = None
+
+
+class SnapshotListResponse(BaseModel):
+    project_id: str
+    schema_version: int
+    head_revision_id: Optional[str] = None
+    total: int
+    max_named_snapshots: int
+    snapshots: list[SnapshotInfo]
+    retention: HistoryRetentionInfo
+    recovery: HistoryRecoveryInfo
+
+
+class SnapshotCreateResponse(BaseModel):
+    snapshot: SnapshotInfo
+    total: int
+    max_named_snapshots: int
+
+
+class SnapshotRenameResponse(BaseModel):
+    snapshot: SnapshotInfo
+
+
+class SnapshotDeleteResponse(BaseModel):
+    ok: bool
+    deleted: bool
+    snapshot_id: str

@@ -39,6 +39,10 @@ def test_index_static_and_fallback(client):
         assert r.status_code == 200 and ctype in r.headers["content-type"] and len(r.content) > 2000
     r = client.get("/static/img/rastergator.png")
     assert r.status_code == 200 and r.headers["content-type"] == "image/png" and len(r.content) > 10000
+    for name in ("deveg-logo.png", "deveg-logo-light.png"):
+        logo = client.get(f"/static/img/{name}")
+        assert logo.status_code == 200 and logo.headers["content-type"] == "image/png" and len(logo.content) > 10000
+        assert name in client.get("/static/js/app.js").text
     assert client.get("/favicon.ico").status_code == 200
     for sky in ("azure_drift.jpg", "golden_calm.jpg", "pastel_dawn.jpg"):
         r = client.get(f"/static/assets/skies/{sky}")

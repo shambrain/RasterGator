@@ -50,6 +50,7 @@ rastergator/
   app.py                 FastAPI app factory, all HTTP routes, render cache, asset validation
   models.py              Pydantic request/response models (Layer, StateUpdate, AutoEnhance*, ScopesResponse, tool requests)
   enhance_service.py     source hashing, analysis LRU cache, auto layer/metadata lifecycle, neutral WB picker
+  history.py             persistent revisions, atomic transactions, crash recovery, named snapshots, retention/compaction
   store.py               ProjectStore: project directories, atomic JSON, assets, masks, thumbnails
   native_engine.py       optional C++ extension loader, status, failure fallback reporting
   __main__.py            `python -m rastergator` launcher (port/host/data/browser flags)
@@ -82,16 +83,21 @@ scripts/
   make_quality_fixtures.py      deterministic CC0 photo-quality fixture generator (22 synthetic + 6 real CC0)
   evaluate_quality_corpus.py    baseline metrics, before/after images, human 100% crop review sheets
   benchmark_native.py    Python reference vs C++17 micro-benchmark (incl. Auto Enhance + scopes)
+  benchmark_history.py   revision capture, compression, listing, snapshot, restore, recovery, memory and disk growth
 tests/
   conftest.py            fixtures (app, client, demo project, synthetic images)
   test_adjust.py         adjustments, presets, auto tone/WB, reference matching
   test_masks.py          every mask algorithm + brush stroke math + demo helpers
   test_store.py          persistence, atomic writes, assets, masks, validation, EXIF/RGBA
   test_api.py            HTTP contract, rendering, export, transforms, tools, security checks
+  test_history.py              persistent history core: transactions, recovery, migration, retention, snapshots
+  test_history_api.py          history/snapshot API, conflict preconditions, server mutation capture
   test_auto_enhance.py         pure engine: analysis determinism, planning, confidence/abstention, bounds
   test_auto_enhance_api.py     analyze/apply/idempotence/replace/remove/PUT metadata/stale source/WB picker
   test_auto_enhance_quality.py 28-fixture photographic-fidelity gates + provenance/provenance checks
   test_scopes.py               waveform/parade/vectorscope engine + scopes API/cache/region sampling
+  test_history.py              revision storage, hashing, grouping, crash recovery, migration, snapshots, retention
+  test_history_api.py          history/snapshot HTTP contracts, all mutation categories, 409 conflicts, restart recovery
   test_native.py         C++ vs Python parity + dispatch (skipped automatically when not built)
   fixtures/photo_quality/      28 CC0 fixtures + manifest.json (purpose, provenance, licence, SHA-256)
   e2e/test_ui_playwright.py  optional browser flows (RG_E2E=1): desktop, layer drag, mobile, Auto Enhance, failure/retry, scopes
@@ -99,6 +105,7 @@ docs/
   RESEARCH.md            design research and citations
   ARCHITECTURE.md        this file
   AUTO_ENHANCE_SPEC.md   product/engineering contract for v1.2 Auto Enhance
+  HISTORY_FORMAT.md      v1.3 revision/snapshot storage, transaction/recovery protocol, API and measured limits
   IMAGE_QUALITY_BENCHMARKS.md  measured corpus baseline, thresholds, 100% crop review, native profile
   auto_enhance_baseline_v1.2.json  machine-readable analysis/plan/metrics baseline (28 fixtures)
   review/v1.2/           before/after review sheets and native-pixel 100% crop sheet
@@ -120,7 +127,16 @@ data/projects/<16-hex-id>/
     retouch_*.png         healed copy created by retouch (base_asset switches to this)
   masks/
     sky_*.png  subject_*.png  background_*.png  skin_*.png  faces_*.png  object_*.png  brush_*.png
+  history/
+    index.json                 ordered revision metadata + current history head + retention
+    index.json.bak             previous valid manifest for index-corruption recovery
+    revisions/
+      <rev_id>.json.gz         immutable compressed editable-state snapshot + checksum
+    snapshots/index.json       named snapshot pointers (no image copies)
+    pending/<txn>.json         write-ahead transaction journal for crash recovery
 ```
+
+`project.json` also carries a small storage-only marker: `"_history": {"schema_version": 1, "head_revision_id": "rev_…", "last_transaction_id": "txn_…", "state_hash": "sha256"}`. It is never accepted from the client and is the commit point that lets recovery decide whether a pending transaction rolled forward.
 
 Masks are 8-bit grayscale PNGs at the project's native canvas resolution (white = affected). Every mask-producing action creates a **new** mask file so undo/redo can point back to previous masks without mutating history. Old mask files are left on disk (small, and useful for recovery).
 
@@ -250,9 +266,17 @@ Automatic masks are computed on a work copy whose longest side is at most 800 px
 
 - `ProjectStore(data_dir)` stores projects under `data_dir/projects/`.
 - IDs are 16 lowercase hex characters; all id lookups validate with a regex. Mask ids are validated against `[A-Za-z0-9_-]{1,64}.png`, so URL segments cannot escape `masks/`.
-- `save` writes `project.json.tmp` then `os.replace`s it (atomic on the same filesystem) and refreshes the 220 px-tall JPEG thumbnail; a broken render never blocks saving.
+- `save` writes a unique `project.json.<uuid>.tmp`, flushes/fsyncs where supported, then `os.replace`s it (atomic on the same filesystem) and refreshes the 220 px-tall JPEG thumbnail; a broken render never blocks saving. Application mutations go through `HistoryManager.commit_state()` so project state and its revision commit together; direct `ProjectStore.save()` remains the low-level atomic writer used by bootstrap/migration and tests.
 - `add_asset_bytes` validates uploads (JPEG/WEBP re-encoded with Pillow so metadata is dropped; PNG kept byte-for-byte after verifying Pillow can decode it).
 - Limits: 80 MB upload, 80 MP decoded image, 16 px minimum side.
+
+### 4.7b Persistent history - `history.py` (v1.3, issue #3)
+
+- `HistoryManager(store)` owns `history/` per project, a per-project in-process lock, retention policy and recovery. It uses compressed full editable-state snapshots (name, layer order/properties, selection, transforms, asset/mask references, Auto Enhance metadata) rather than image copies, rendered buffers or JSON-patch replay. Immutable originals and old assets/masks are never modified or garbage-collected.
+- **Write protocol:** canonicalize state + SHA-256 hash → dedupe/no-op if unchanged → validate asset/mask references → write gzip snapshot (fixed `mtime=0`, stable compression) and validate state hash/checksum → atomically write `pending/<txn>.json` → atomically save `project.json` with the new `_history` marker → atomically replace `index.json` (preserving `.bak`) → remove journal/temp files. Coalesced slider autosaves keep the active revision ID but stage the replacement snapshot until the project commits. See [HISTORY_FORMAT.md](HISTORY_FORMAT.md).
+- **Recovery:** on startup (`create_app`) and before history reads/mutations, pending journals are replayed idempotently: if the project marker points to the new transaction, the snapshot is validated and the index is rolled forward; if the project marker still points to the old head, the orphan snapshot/journal is removed. Unrecognised disagreements preserve all files, report a degraded diagnostic, and never block opening/exporting the current project. Corrupt `index.json` is rebuilt from valid immutable snapshots; a corrupt single snapshot is isolated as unavailable; missing asset/mask dependencies refuse restoration without mutating the project.
+- **Restoration:** revision/snapshot restore validates expected head, snapshot checksum/state hash, asset/mask dependencies, layer invariants and a render smoke test, then commits a new revision (`revision_restore`/`snapshot_restore`, `restored_from_revision_id` set) so newer history is never deleted. Undo/redo remain 45-step in-memory stack; every persisted undo/redo/restore result is also a revision and restore pushes the pre-restore state onto the in-memory stack.
+- **Retention:** default latest 100 unpinned revisions, max 100 named snapshots, 50 MiB revision-data budget per project (env overrides `RASTERGATOR_HISTORY_MAX_REVISIONS`, `RASTERGATOR_HISTORY_MAX_SNAPSHOTS`, `RASTERGATOR_HISTORY_BUDGET_BYTES`). Pinned revisions, the active head and pending transaction dependencies are never pruned; over-budget pinned sets are reported rather than silently deleting snapshots. Compaction is journalled and removes only eligible `revisions/*.json.gz` entries.
 
 ### 4.8 Native C++17 acceleration (optional, built with Visual Studio)
 
@@ -283,7 +307,7 @@ Build with `native/build.ps1` (Visual Studio 2019/2022/2026 generator, MSVC + bu
 
 ## 5. HTTP API
 
-All endpoints are served by `rastergator.app:create_app`. Errors are JSON `{"detail": ...}`; `FileNotFoundError → 404`, `ValueError → 400`.
+All endpoints are served by `rastergator.app:create_app`. Errors are JSON `{"detail": ...}`; missing resources are 404, validation errors 400/422, and history conflicts/unavailable/missing dependencies/quota return 409 with structured `code` and `message`.
 
 | Method & path | Purpose |
 |---|---|
@@ -295,7 +319,7 @@ All endpoints are served by `rastergator.app:create_app`. Errors are JSON `{"det
 | `POST /api/projects` | Multipart `file` (+ optional `name`) → decode, validate, save, return project (201). |
 | `POST /api/projects/demo` | Create a project from the bundled synthetic demo valley (201). |
 | `GET /api/projects/{pid}` | Full project document. |
-| `PUT /api/projects/{pid}` | Save `StateUpdate` (`layers`, `selected_layer`, `transform`, `name`, optional `base_asset`, optional `auto_enhance`). Validates unique layer ids, non-empty layers, and that every `base_asset`, non-builtin `sky_asset`, `reference_asset` and `image_asset` exists inside the project's own assets folder. Auto Enhance metadata reconciliation: layer absent → record removed; field omitted → record kept and `current_values`/`manual_edited` refreshed from the layer; `auto_enhance: null` → record cleared and the layer becomes ordinary; explicit record → stored. |
+| `PUT /api/projects/{pid}` | Save `StateUpdate` (`layers`, `selected_layer`, `transform`, `name`, optional `base_asset`, optional `auto_enhance`, plus optional history metadata `operation`, `label`, `operation_id`, `finalize`, `expected_head_revision_id`; header `X-RasterGator-Expected-Head` / `X-RasterGator-Operation-Id` accepted). Commits a grouped revision; repeated identical state is deduped and a stale expected head returns `409 stale_head`. Validates unique layer ids, non-empty layers, and that every `base_asset`, non-builtin `sky_asset`, `reference_asset` and `image_asset` exists inside the project's own assets folder. Auto Enhance metadata reconciliation: layer absent → record removed; field omitted → record kept and `current_values`/`manual_edited` refreshed from the layer; `auto_enhance: null` → record cleared and the layer becomes ordinary; explicit record → stored. |
 | `DELETE /api/projects/{pid}` | Remove the project directory. |
 | `GET /api/projects/{pid}/thumb` | Cached/generated JPEG thumbnail. |
 | `GET /api/projects/{pid}/render?max_dim&format&quality` | Render preview/result; cached in memory by state hash. Returns `X-RasterGator-State`. |
@@ -309,6 +333,14 @@ All endpoints are served by `rastergator.app:create_app`. Errors are JSON `{"det
 | `POST /api/projects/{pid}/enhance/apply` | `EnhanceApplyRequest` (`source_hash`, `engine_version`, optional `analysis_id`, preferences) → 409 `stale_source` / `stale_engine_version` / `stale_analysis` on mismatch; otherwise atomically adds/replaces the single `auto_enhance` layer at index 1 and versioned metadata. Idempotent: unchanged re-apply returns `changed:false` without writing. `EnhanceApplyResponse`. |
 | `DELETE /api/projects/{pid}/enhance` | Remove only the `auto_enhance` layer and its metadata, preserving Base Grade, user layers and transforms; idempotent (`removed:false, changed:false`). `EnhanceRemoveResponse`. |
 | `POST /api/projects/{pid}/enhance/wb-pick` | `EnhanceWbPickRequest` (`x`,`y` normalised, `radius`, optional `layer_id`, `apply`, `strength`) → samples the current render patch, rejects too-dark/colourful/clipped/textured samples (400), computes an incremental temperature/tint delta and optionally updates the target adjustment layer; `EnhanceWbPickResponse` with sample stats, delta, values and project. |
+| `GET /api/projects/{pid}/history?limit&offset` | Ordered persistent revision timeline (newest first), head, pagination, usage/retention, snapshot count, recovery diagnostics. Does not decompress snapshots for listing. |
+| `GET /api/projects/{pid}/history/{revision_id}` | Revision metadata + availability/restorability, snapshot checksum/state-hash validation and dependency/render status. |
+| `POST /api/projects/{pid}/history/{revision_id}/restore` | `HistoryRestoreRequest` (`expected_head_revision_id?`, `label?`) → validates and commits a new `revision_restore` revision; returns updated project, new/previous/restored-from IDs, changed flag, validation + recovery info. |
+| `GET /api/projects/{pid}/snapshots` | Named snapshot pointers with pinned revision info and retention usage. |
+| `POST /api/projects/{pid}/snapshots` | `{name, expected_head_revision_id?}` creates a named pointer to the current committed head (duplicate names allowed, max 100; 201). |
+| `PATCH /api/projects/{pid}/snapshots/{snapshot_id}` | Rename snapshot metadata only (`{name}`); never modifies the revision. |
+| `POST /api/projects/{pid}/snapshots/{snapshot_id}/restore` | Restores the pinned revision as a new `snapshot_restore` revision (reversible, newer history kept). |
+| `DELETE /api/projects/{pid}/snapshots/{snapshot_id}` | Deletes only the snapshot pointer; repeated deletion returns `deleted:false` harmlessly; assets/revisions untouched. |
 | `GET /api/projects/{pid}/scopes?region&max_dim` | `ScopesResponse`: luma waveform, RGB parade, Cb/Cr vectorscope density grids, stats, `region` (`key`,`kind`,`label`,`coverage`), explicit 8-bit sRGB labels. `region` = `image` (default), `mask:<mask_id>`, `mask:visible`, or `auto:subject|sky|skin|faces`; stored masks are transformed with `pipeline.apply_transform` to match the crop/rotation/flips of the rendered image before resizing/union. Empty masks return 400, unknown masks 404; a corrupted mask that prevents rendering returns 404 without project mutation. Cached in the render cache by render state hash + scope engine + region + max_dim (`X-RasterGator-Cache: hit/miss`); pixels/project never change. |
 | `POST /api/projects/{pid}/detect` | YOLOv8n detection on the current render → `{detections, width, height}`. |
 | `POST /api/projects/{pid}/mask/auto` | `{kind, layer_id, feather, box?}` for `sky`, `subject`, `background`, `skin`, `faces`, `object` → `{project, mask_id, mask_url, covers, boxes}`; sets `layer.mask`, `selected_layer`, and records `ai.last_auto_mask`. |
@@ -331,7 +363,7 @@ Request models live in `models.py`; the state update schema only allows `normal`
 
 ### Command palette (Ctrl+K / ⌘K)
 
-`commandCatalog()` builds commands from current state: File (open, demo, save, export), Go to (six tool tabs), Edit (undo/redo, Auto Enhance + re-analyse/pick-neutral/analysis/remove when applied, auto tone/WB, add adjustment/overlay, detect objects), View (scopes, split compare, Calm Focus, fit, reduce motion), Preferences (open; toggle auto-enhance on import), Theme (all six themes with swatch) and Help. Each command carries a title, plain-language hint, icon and lowercase keyword string. `filterCommands(query)` tokenises whitespace-separated terms (AND match) and boosts exact/prefix title matches; results are grouped in the DOM and capped at 40. `openPalette()` focuses and selects the input synchronously so fast typing right after `Ctrl+K` never loses characters. Arrow keys/Home/End move the active `aria-activedescendant` option, Enter runs it (after closing the palette), Escape closes, and the backdrop click closes. Commands that change the workspace call the same functions as the visible UI (`openTab`, `handleAction`, `applyTheme`, `setFocus`, `toggleCompare`, `resetView`, `undo/redo`) so behaviour stays consistent.
+`commandCatalog()` builds commands from current state: File (open, demo, save, export), Go to (six tool tabs), Edit (undo/redo, Auto Enhance + re-analyse/pick-neutral/analysis/remove when applied, auto tone/WB, add adjustment/overlay, detect objects), History (Open Revision History, Create Named Snapshot, Restore Previous Revision), View (scopes, split compare, Calm Focus, fit, reduce motion), Preferences (open; toggle auto-enhance on import), Theme (all six themes with swatch) and Help. Each command carries a title, plain-language hint, icon and lowercase keyword string. `filterCommands(query)` tokenises whitespace-separated terms (AND match) and boosts exact/prefix title matches; results are grouped in the DOM and capped at 40. `openPalette()` focuses and selects the input synchronously so fast typing right after `Ctrl+K` never loses characters. Arrow keys/Home/End move the active `aria-activedescendant` option, Enter runs it (after closing the palette), Escape closes, and the backdrop click closes. Commands that change the workspace call the same functions as the visible UI (`openTab`, `handleAction`, `applyTheme`, `setFocus`, `toggleCompare`, `resetView`, `undo/redo`) so behaviour stays consistent.
 
 ### Layer drag-and-drop reorder
 
@@ -348,8 +380,9 @@ The stage sets `touch-action: none` and tracks active touch pointers in `ui.touc
 ### State and history
 
 - `state` mirrors the backend project document. `ui` holds ephemeral view state (selected tab/tool, zoom/pan, compare mode, brush size, detections, theme-independent caches).
-- `history` / `redoStack` hold JSON snapshots of `{layers, selected_layer, transform, base_asset, auto_enhance}` (max 45). A snapshot is pushed before every mutating action and once per slider drag (`ui.activeSlider`/`ui.activeProp` track the active control). Undo/redo restores the snapshot, marks `pendingSync` and immediately saves through the normal autosave path (including sending `auto_enhance` so server metadata follows the restored layer state). Tool-created layers/masks arrive as a complete server document, so undo also restores the previous `mask_id` and `base_asset`; Auto Enhance apply/remove/re-analyse/picker responses are adopted as complete documents.
-- Undo history is in-memory per browser tab; after a reload the project is intact but the undo stack starts fresh (the original is still preserved as `original_asset`).
+- `history` / `redoStack` hold 45 fast in-memory JSON snapshots (`name`, layers, selection, transform, base_asset, auto_enhance); `redoStack` resets on reload, while the persistent timeline in `history/` remains.
+- Every discrete edit queues a new operation ID; continuous slider/opacity drags reuse one operation ID (`beginEdit`/`finishEdit`) so repeated autosaves coalesce into one revision. `runSync` sends `operation`, `label`, `operation_id`, `finalize`, and the server head as `expected_head_revision_id`/`X-RasterGator-Expected-Head`, then adopts the server-returned `_history` head. Stale tabs get a 409 conflict toast instead of overwriting.
+- Undo/redo/restores queue `undo`/`redo` revisions and persist through the same autosave path; restoring a revision pushes the pre-restore state onto the in-memory stack so Undo recovers it and Redo reapplies it. Server-side mutations (Auto Enhance, WB picker, masks, retouch, sky/reference/overlay) commit their own typed revision server-side and responses are adopted whole. History/snapshot actions flush pending edits first and refuse to proceed after a failed save.
 
 ### Auto Enhance, preferences and scopes UI
 
@@ -357,11 +390,12 @@ The stage sets `touch-action: none` and tracks active touch pointers in `ui.touc
 - **Import preference:** `localStorage['rg-auto-enhance-new']` is ON unless explicitly `'0'` (Preferences popover accessed from Prefs button or palette). `createFromFile()` (user imports only) runs `runImportAutoEnhance()` once after `finishNewProject`; demo, reopen, reference, sky, overlay and project switch never auto-run. Failures pop the provisional history snapshot, leave the project as a base-only document, and show an error toast with a **Retry** action. The applied layer is undoable with one Ctrl+Z.
 - **Analysis modal:** Show analysis reads `state.auto_enhance` and displays engine/source-space badges, scene cues, luminance/clipping/colour cards, neutral evidence/mixed lighting, faces/skin/sky/subject coverage, protections, abstentions and all 18 decisions with proposed value/status/confidence/reason.
 - **Neutral picker:** Pick neutral toggles `ui.aePick`; the stage uses a crosshair hint and the next in-image click calls `/enhance/wb-pick` (default 0.03 radius). Esc cancels. Success marks the auto layer manually edited (or updates Base Grade when no auto layer), pushes one undo snapshot and refreshes preview/histogram/scopes.
+- **History card and modal:** right-inspector History card (`Open`) or palette **Open Revision History** opens a modal with a storage/retention meter, recovery warnings, revisions newest-first (paginated 50 at a time), read-only revision inspection before explicit Restore, and a separate Named snapshots section. Create/rename use an accessible form dialog; restore/delete require explicit confirmation; all controls have ARIA labels, focus is trapped in the modal and restored on close, Escape dismisses, and mobile stacks timeline/snapshots within 390 px. Snapshot names are escaped; restore never alters/deletes other revisions.
 - **Scopes card/modal:** the right inspector's collapsible-style Scopes card shows Waveform / RGB parade / Vectorscope tabs, a labelled sampling-region select (whole image, visible mask(s), per-layer mask, auto subject/sky/skin/faces), a canvas, region coverage + luma/clip footer and an explicit `8-bit sRGB` source label; the expand button or palette **Show scopes** opens the same controls in a larger modal for narrow screens/phones. Canvas drawing is dependency-free `ImageData` density plotting with neutral graticule and **no universal skin-tone target line**.
 
 ### Autosave, previews and races
 
-- `scheduleSync(delay)` marks the save pill "Saving…", sets `pendingSync`, and starts one timer if none is running. `runSync()` serialises saves: if a save is in flight, the loop runs another pass as soon as it finishes. A flush (`flushSync`) runs before opening or importing another project, and `beforeunload`/`visibilitychange` send a keepalive `PUT` for pending edits.
+- `scheduleSync(delay)` marks the save pill "Saving.", sets `pendingSync`, and starts one timer if none is running. `runSync()` serialises saves: if a save is in flight, the loop runs another pass as soon as it finishes, sending operation metadata + expected head. `flushSync()` finalizes any active edit group and drains both in-flight and queued saves before opening/importing another project, Auto Enhance, snapshot/restore or history actions; failed pending saves block those actions. `beforeunload`/`visibilitychange` send a keepalive `PUT` with operation metadata and expected head.
 - `loadPreview()` increments a sequence number so stale image responses are discarded; previews are fetched as blobs, decoded with `createImageBitmap` and drawn on the stage canvas. Renders for an in-flight sequence can be cancelled by newer edits.
 - Server tools that return a document (`mask/auto`, `mask/brush`, sky, reference, overlay, retouch) go through `adoptDoc(res.project, {preserveView: true})`. This keeps the user's current layer selection unless the server added a brand-new layer (sky/reference/overlay).
 - `loadHistogram()` updates the right-panel canvas and exposure strip. `loadPreview()` also schedules `loadScopes()` (one request per region, ignored if project/sequence/region are stale); scope responses are cached server-side per render hash.
@@ -393,13 +427,13 @@ Compare mode draws the original preview on the left and the edited preview clipp
 
 ### Themes, Fluent surfaces and responsive CSS
 
-Themes are CSS custom-property sets selected by `html[data-theme]` (`rastergator`, `blue-hour`, `paper-calm`, `forest-mist`, `slate-studio`, `midnight-contrast`). Theme and reduced-motion choices persist in `localStorage`. Fluent details live in the "fluent details & command palette" CSS section: acrylic popovers and palette (`backdrop-filter: blur(26px) saturate(1.35)` with opaque fallback), a vertical selection pill on the active rail button, inner-highlight depth and pressed scale on primary buttons, animated drop indicators for layer drag, a `.native-badge` compute pill, and the command palette panel. The top bar includes a command trigger with a `Ctrl K` keycap; it collapses to an icon at ≤1100 px. Layout breakpoints:
+Themes are CSS custom-property sets selected by `html[data-theme]` (`rastergator`, `blue-hour`, `paper-calm`, `forest-mist`, `slate-studio`, `midnight-contrast`). Theme and reduced-motion choices persist in `localStorage`. Fluent details live in the "fluent details & command palette" CSS section: acrylic popovers and palette (`backdrop-filter: blur(26px) saturate(1.35)` with opaque fallback), a vertical selection pill on the active rail button, inner-highlight depth and pressed scale on primary buttons, animated drop indicators for layer drag, a `.native-badge` compute pill, and the command palette panel. The top bar includes a command trigger with a `Ctrl K` keycap; it collapses to an icon at ≤1120 px. Layout breakpoints:
 
 | Width | Layout |
 |---|---|
 | > 1260 px | rail + left panel + stage + right inspector (4 columns) |
 | ≤ 1260 px | inspector hidden (histogram/info replaced by stage status and Layers info) |
-| ≤ 1100 px | top-bar labels collapse to icons (Export keeps its label) |
+| ≤ 1120 px | top-bar labels collapse to icons (Export keeps its label) |
 | ≤ 980 px | narrower rail/panel; `only-wide` items hidden |
 | ≤ 860 px | brand text and save pill hidden |
 | ≤ 760 px | top bar wraps to two rows; rail + stage only; tools in slide-in drawer; popovers and export sheet become fixed overlays; stage hint shortens |
@@ -412,24 +446,24 @@ Themes are CSS custom-property sets selected by `html[data-theme]` (`rastergator
 - **Uploads:** limited to 80 MB and 80 MP; decoded with Pillow (EXIF transpose) and re-encoded when stored as JPEG/PNG assets; SVG/HTML and other non-raster inputs are rejected by the decoders. Uploaded file names never become paths.
 - **Paths:** project ids are 16 hex chars; asset and mask lookups are validated to a single basename / safe id; SPA fallback never serves files; FastAPI's OpenAPI schema is exposed only under `/api/docs` and `/api/openapi.json` locally.
 - **No telemetry, analytics, remote fonts, CDNs or cloud calls.** The frontend references only same-origin URLs.
-- **Data retention:** projects live in `data/` (or `RASTERGATOR_DATA`) until the user deletes them from Recent or removes the directory. Old mask and retouch files remain after undo/overwrite (no garbage collection yet).
+- **Data retention:** projects live in `data/` (or `RASTERGATOR_DATA`) until the user deletes them from Recent or removes the directory. Old mask and retouch files remain after undo/overwrite (no garbage collection yet). History keeps the latest 100 unpinned revisions, pinned snapshot revisions (max 100 snapshots) and honours a 50 MiB revision-data budget per project; over-budget pinned histories report a warning instead of silently deleting snapshots.
 
 Known limitations:
 
-- Single-user, single-process server with in-memory render cache; no multi-user locking. Concurrent browser tabs editing the same project will overwrite each other's last write.
+- Single-user, single-process server with in-memory render cache and per-project history locks; no multi-process/multi-user editing support. Concurrent browser tabs send an expected-head precondition and receive `409 stale_head` instead of silently overwriting newer work.
 - Sky masking is a colour/connectivity + GrabCut heuristic; it works best on bright blue/overcast skies and can need hand refinement on complex sunsets or very blue foregrounds. The brush and subtract mode exist for that.
 - YOLOv8n at 320 px is chosen for size and CPU speed; small or unusual objects may be missed. Detection runs on the current render, including sky replacement and overlays.
 - Retouch is OpenCV Telea inpainting: good for small distractions, not a generative fill.
-- Undo history is per-tab and capped at 45 steps; it does not persist across reloads.
+- In-memory undo/redo remains per-tab and capped at 45 steps; persistent revisions/named snapshots survive reloads and backend restarts via `history/`.
 - Exports are sRGB, 8-bit. There is no RAW decoder, colour-profile conversion or HDR pipeline.
 - Maximum 80 MB / 80 MP input; very large photos are slower to render (the preview is capped at 1400 px, but export and some masks run at full resolution).
 
 ## 8. Testing and CI
 
-- `python -m pytest -q` runs the backend suite in forced/automatic mode. Without the native extension it is **80 passed, 29 skipped** (~46 s): existing core tests plus Auto Enhance pure/API/quality/scopes tests; the 27 native parity/dispatch tests and the native Auto Enhance parity test skip automatically. With the C++ extension built the same command is **108 passed, 1 skipped** (~44 s). Auto Enhance quality tests run all 28 CC0 fixtures in both modes and enforce the measured thresholds in [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).
+- `python -m pytest -q` runs the backend suite in forced/automatic mode. Without the native extension it is **113 passed, 29 skipped** (~48 s): existing core tests plus Auto Enhance pure/API/quality/scopes tests; the 27 native parity/dispatch tests and the native Auto Enhance parity test skip automatically. With the C++ extension built the same command is **141 passed, 1 skipped** (~46 s). Auto Enhance quality tests run all 28 CC0 fixtures in both modes and enforce the measured thresholds in [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).
 - **With the C++ extension built** the same command runs **66 tests**: all core tests now exercise the native dispatch path through `apply_adjustments`/`blend_layer`, and `tests/test_native.py` adds parity comparisons for 14 adjustment scenarios (exposure, white balance, tone, vibrance, dehaze ±, clarity, sharpen, fade/vignette, noise reduction, four presets), all 9 blend modes × mask × opacity, grain statistics, shape resizing and tiny-image handling, plus the identity shortcut.
-- `RG_E2E=1 python -m pytest tests/e2e -q` runs six Playwright tests against a real uvicorn subprocess: desktop editing/export/reload, layer-stack drag-reorder, mobile layout, the full Auto Enhance flow (import preference ON default, one-click toolbar, undo/redo persistence, Amount/Intent/mood toggle re-planning, picker, analysis modal, remove/undo, preference OFF on new import), import failure with clean project + Retry toast, and Scopes (card tabs, mask/auto-region sampling, modal, palette, mobile fit/no overflow). Tests are skipped automatically unless `RG_E2E=1`; they use Google Chrome (`channel="chrome"`) or a Playwright-installed Chromium.
-- `scripts/make_assets.py`, `scripts/make_skies.py`, `scripts/make_quality_fixtures.py` and `scripts/evaluate_quality_corpus.py` generate the demo/sky plates and the 28-image photo-quality corpus (22 procedural + 6 CC0 Wikimedia real photos, attribution in manifest/benchmark doc); no personal photos are committed. `tests/test_auto_enhance_quality.py` + `tests/test_scopes.py` cover the new engine/corpus/scopes contracts. `scripts/benchmark_native.py` reports the C++ vs Python timings shown above.
+- `RG_E2E=1 python -m pytest tests/e2e -q` runs eight Playwright tests against a real uvicorn subprocess: desktop editing/export/reload, layer-stack drag-reorder, mobile layout, the full Auto Enhance flow, import failure with clean project + Retry toast, Scopes desktop/mobile, and the persistent-history desktop/mobile scenario (import → Auto Enhance → grouped exposure/contrast autosaves → sky mask → named snapshot → sky layer/opacity → reload → restore snapshot → verify state/layers/masks → undo/redo → create/rename/delete snapshot → restart backend → verify remaining timeline/snapshot restore). Tests are skipped automatically unless `RG_E2E=1`; they use Google Chrome (`channel="chrome"`) or a Playwright-installed Chromium.
+- `scripts/make_assets.py`, `scripts/make_skies.py`, `scripts/make_quality_fixtures.py` and `scripts/evaluate_quality_corpus.py` generate the demo/sky plates and the 28-image photo-quality corpus (22 procedural + 6 CC0 Wikimedia real photos, attribution in manifest/benchmark doc); no personal photos are committed. `tests/test_auto_enhance_quality.py` + `tests/test_scopes.py` cover the new engine/corpus/scopes contracts; `tests/test_history.py` + `tests/test_history_api.py` cover storage/transactions/recovery/retention/migration/snapshots and the history API/socket/restart contracts. `scripts/benchmark_history.py` reports measured revision capture, compression, listing, snapshot, restore, recovery, memory and disk growth. `scripts/benchmark_native.py` reports the C++ vs Python timings shown above.
 - **GitHub Actions** (`.github/workflows/ci.yml`) runs on `ubuntu-latest` and `windows-latest` with Python 3.11: install requirements, run tests with `RASTERGATOR_NATIVE=0`, build the native module (`native/build.ps1` on Windows, `native/build.sh` on Linux), run tests with `RASTERGATOR_NATIVE=1`, then boot-check `/api/meta` with native available.
 
 ## 9. Extending

@@ -1,6 +1,6 @@
 # RasterGator — progress & analysis dashboard
 
-_Last updated: 2026-12-19 · version 1.2.0 · branch `feat/v1.2-auto-enhance` → PR #11 to `main`_
+_Last updated: 2026-12-19 - version 1.3.0 - branch `feat/v1.3-persistent-history` - PR pending to `main`_
 
 This page is the single source of truth for **what exists today, how it is verified, what is still rough, and what comes next**. It is written so a reviewer, collaborator or future session can assess the project quickly and pick up work without re-reading the whole codebase.
 
@@ -9,19 +9,19 @@ This page is the single source of truth for **what exists today, how it is verif
 | Item | Current state |
 |---|---|
 | App | RasterGator — calm, local-first, non-destructive photo editor |
-| Version | **1.2.0** (`rastergator/__init__.py`, `pyproject.toml`) |
+| Version | **1.3.0** (`rastergator/__init__.py`, `pyproject.toml`) |
 | Stack | Python 3.11 · FastAPI · NumPy / OpenCV / Pillow · **C++17 native extension (pybind11 + CMake + Visual Studio)** · dependency-free ES-module SPA |
 | Compute core | Optional C++17 kernels for `apply_adjustments` + `blend_layer`, automatic Python fallback. Status shown in-app (`C++17 · N threads` / `Python core`) and via `/api/meta → native` |
 | Desktop / mobile | 4-column desktop, responsive tablet, phone drawer with pinch & double-tap zoom; 6 themes; verified WCAG AA text contrast |
-| Data | Local only: `data/projects/<id>/project.json`, `assets/`, `masks/`, `thumb.jpg`; no account, cloud, telemetry or CDN |
+| Data | Local only: `data/projects/<id>/project.json`, `assets/`, `masks/`, `thumb.jpg`, and `history/` (immutable `.json.gz` revisions, `index.json` + backup, named `snapshots/index.json`, `pending/` transaction journals); no account, cloud, telemetry or CDN |
 | Model | Bundled YOLOv8n ONNX (12.4 MB, Ultralytics AGPL-3.0) for on-device object detection |
-| Automated tests | **108 passed, 1 skipped** with native built (local; 39 existing + new Auto Enhance/scopes/quality) · **80 passed, 29 skipped** pure-Python fallback · **6 Playwright browser flows** passed (optional `RG_E2E=1`, desktop + mobile) |
+| Automated tests | **141 passed, 1 skipped** with native built (local) + **113 passed, 29 skipped** pure-Python fallback + **8 Playwright browser flows** passed (optional `RG_E2E=1`, desktop + mobile, including persistent-history backend restart scenario) |
 | CI | GitHub Actions on Ubuntu + Windows, Python 3.11 — fallback tests → native build (GCC / MSVC) → native tests → boot check. **Green** on PR #11 runs [50488839459](https://github.com/shambrain/RasterGator/actions/runs/50488839459), [50489329037](https://github.com/shambrain/RasterGator/actions/runs/50489329037) and [50491320884](https://github.com/shambrain/RasterGator/actions/runs/50491320884) (latest verified code commit `d0dc5fa`: Ubuntu 1m49s, Windows 3m27s). Later review/test-only commits re-run the same workflow; live status is on PR #11 checks. |
 | Native benchmark (12 threads, MSVC 19.52, 1600×1067) | Adjustments **3.4×**, overlay blend **24.9×**, 2-layer preview **4.0×**, full-res export **3.1×**, Auto Enhance apply plan **3.5×** vs Python reference; analysis 261 ms, plan 0.04 ms, scopes@720 49 ms |
 | Code size (approx.) | Backend Python ~2.8k lines · native C++/CMake 0.8k · frontend JS/CSS/HTML ~3.6k · tests ~3.8k Python · docs ~2.2k Markdown + 28 CC0 fixtures |
 | License | MIT for project code; third-party notices in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) |
-| Releases | `v1.1.0` released; v1.2.0 via feature branch/PR pending merge |
-| Open backlog | 10 tracked issues across milestones **v1.2 — Speed & workflow** and **v2.0 — Formats & distribution** (section 6) |
+| Releases | `v1.1.0` released; v1.2.0 merged via PR #11 (`ed9ff12`); v1.3.0 on `feat/v1.3-persistent-history` pending review/merge |
+| Open backlog | 10 tracked issues across **v1.2 - Speed & workflow**, **v1.3 - History & recovery** and **v2.0 - Formats & distribution** (section 6) |
 
 ## 2. Requirement traceability (original brief → status)
 
@@ -41,6 +41,7 @@ This page is the single source of truth for **what exists today, how it is verif
 | *v1.2:* calibrated Auto Enhance + import preference + analysis audit (#8) | ✅ Done | `engine/auto_enhance.py`, `enhance_service.py`, `/enhance/*` API, top-bar/card/modal/neutral picker UI, 6-file tests + E2E; documented in `AUTO_ENHANCE_SPEC.md` / `ARCHITECTURE.md` |
 | *v1.2:* photographic-fidelity regression corpus (#9) | ✅ Done | 28 CC0 fixtures + manifest/generator, `evaluate_quality_corpus.py`, measured thresholds, baseline JSON, 100% crop review (`docs/IMAGE_QUALITY_BENCHMARKS.md`) |
 | *v1.2:* waveform, RGB parade, vectorscope (#10) | ✅ Done | `engine/scopes.py`, `/scopes` endpoint with regions/cache/8-bit sRGB labels, right-panel card + modal + palette + mobile E2E |
+| *v1.3:* persistent revision history, named snapshots, recovery & retention (#3) | Done | `rastergator/history.py`, `history/` storage with crash-safe journal/recovery, history + snapshot API, all mutation capture/grouping, History card/modal/dialogs, expected-head 409 conflicts, migration/retention/quota, 25 history tests + desktop/mobile restart E2E; see [HISTORY_FORMAT.md](HISTORY_FORMAT.md) |
 
 ## 3. Feature status detail
 
@@ -53,7 +54,7 @@ This page is the single source of truth for **what exists today, how it is verif
 | Recent projects popover + empty-state recents + thumbnails | ✅ | Server thumbs refreshed on save; delete from Recent |
 | Rename project / layer | ✅ | Project name input; layer name input in Layers |
 | Autosave + save-state pill + `Ctrl+S` + unload/visibility flush | ✅ | Serialized sync loop; race-safe preview sequence numbers; flush before project switch |
-| Undo / redo | 🟡 | 45 steps in browser memory; covers sliders, presets, auto tone, layers, reorder, masks, brush, retouch, transforms. **Resets on reload** → issue #3 |
+| Undo / redo + persistent history | Done | 45-step in-memory undo/redo for speed + persistent immutable revisions and named snapshots in `history/` across reloads/restarts; undo/redo/restore operations are revisions; expected-head 409 prevents stale-tab overwrite; History panel desktop/mobile |
 | Export JPEG / PNG / WebP full-res + quality | ✅ | Export modal; verified PNG 1600×1067 magic in E2E |
 | Export presets / batch export | ⬜ | Issue #2 |
 | Drag-to-reorder layers | ✅ | Grip handle on non-base cards; base pinned; undoable; Up/Down kept for keyboard/touch |
@@ -86,7 +87,7 @@ This page is the single source of truth for **what exists today, how it is verif
 | Calm Focus (`F`), reduced motion | ✅ | Hides inspector/secondary actions; OS + in-app toggle |
 | Responsive phone drawer | ✅ | ≤ 760 px overlay drawer; tap rail opens, tap photo strip closes, Tools toggles |
 | Touch pinch zoom + double-tap zoom | ✅ | Pointer-event based, no external library; tested in E2E (double tap) + manual synthetic pinch probe |
-| Accessibility | 🟡 | Skip link, ARIA labels/pressed states, focus rings, live toasts, reduced motion, analysis/scopes modal close/Esc, labelled scope canvases, 32 px+ targets. Focus trap/restore in overlays, axe automation, 200% zoom audit → issue #4 |
+| Accessibility | Partial | Skip link, ARIA labels/pressed states, focus rings, live toasts, reduced motion, analysis/scopes/history modal labels + close/Esc, history dialog focus trap/return, labelled restore/delete actions, 32 px+ targets. Full axe automation/200% zoom audit remains issue #4 |
 | Walkthrough video + end-user guide | ⬜ | Issue #7 |
 
 ### 3.4 Native / Visual Studio
@@ -106,30 +107,40 @@ This page is the single source of truth for **what exists today, how it is verif
 
 ```powershell
 # From the repo root, with .venv Python 3.11
-.venv\Scripts\python.exe -m pytest -q                       # native built: 66 passed, 1 skipped (E2E)
-$env:RASTERGATOR_NATIVE="0"; .venv\Scripts\python.exe -m pytest -q   # fallback: 39 passed, 28 skipped
+.venv\Scripts\python.exe -m pytest -q                       # native built: 141 passed, 1 skipped (E2E)
+$env:RASTERGATOR_NATIVE="0"; .venv\Scripts\python.exe -m pytest -q   # fallback: 113 passed, 29 skipped
 Remove-Item Env:RASTERGATOR_NATIVE
-$env:RG_E2E="1"; .venv\Scripts\python.exe -m pytest tests/e2e -q     # 3 passed
+$env:RG_E2E="1"; .venv\Scripts\python.exe -m pytest tests/e2e -q     # 8 passed
+.venv\Scripts\python.exe scripts\benchmark_history.py        # history latency/memory/disk table
 .venv\Scripts\python.exe scripts\benchmark_native.py         # timings table
 ```
 
 Current evidence (2026-12-19, v1.2 local verification):
 
-- **Native suite:** `108 passed, 1 skipped` in ~44 s (includes Auto Enhance pure/API/quality tests, 21 scopes tests, 27 existing parity tests, Auto Enhance native-plan parity).
-- **Fallback suite (`RASTERGATOR_NATIVE=0`):** `80 passed, 29 skipped` in ~46 s.
-- **Playwright (`RG_E2E=1`):** `6 passed` in ~34 s — original desktop/layer-drag/mobile flows plus Auto Enhance full flow, import-failure retry, and scopes card/modal/regions/mobile.
+- **Native suite:** `141 passed, 1 skipped` in ~46 s (includes 22 history core tests, 11 history API tests, Auto Enhance pure/API/quality, 21 scopes tests, native parity + Auto Enhance native-plan parity).
+- **Fallback suite (`RASTERGATOR_NATIVE=0`):** `113 passed, 29 skipped` in ~48 s.
+- **Playwright (`RG_E2E=1`):** `8 passed` (~60 s) - original desktop/layer-drag/mobile flows, Auto Enhance full flow, import-failure retry, scopes desktop/mobile, and persistent-history desktop/mobile scenario (import, Auto Enhance, grouped slider autosave, sky mask, named snapshot, sky opacity, reload, snapshot restore, layer/mask verification, undo/redo, snapshot create/rename/delete, backend restart, remaining timeline/snapshot restore).
 - **Fixture integrity:** `scripts/make_quality_fixtures.py --check` → `28 files`, all CC0, SHA-256 verified.
 - **Quality baseline:** `docs/auto_enhance_baseline_v1.2.json` (28 fixtures, analysis + plan + metrics + output hashes, fallback path of record) and review sheets in `docs/review/v1.2/`; human 100% crop pass recorded in [IMAGE_QUALITY_BENCHMARKS.md](IMAGE_QUALITY_BENCHMARKS.md).
 - **Benchmark (12 threads, MSVC 19.52):** `apply_adjustments` 271.8→78.9 ms (3.4×), overlay blend 131.4→5.3 ms (24.9×), 2-layer render @1400 492.5→122.0 ms (4.0×), full-res 605.8→195.3 ms (3.1×), Auto Enhance apply plan 177.4→51.3 ms (3.5×), analyze 261.3 ms, plan 0.04 ms, scopes@720 49.1 ms.
-- **CI:** PR #11 runs [50488839459](https://github.com/shambrain/RasterGator/actions/runs/50488839459), [50489329037](https://github.com/shambrain/RasterGator/actions/runs/50489329037) and [50491320884](https://github.com/shambrain/RasterGator/actions/runs/50491320884) are **green on Ubuntu and Windows** (fallback tests → native build via GCC/MSVC → native tests → boot check). Latest verified code run 50491320884: Ubuntu 1m49s, Windows 3m27s; later review/docs commits rerun the same CI workflow and are tracked on PR #11. Earlier 1.1 runs also green.
+- **CI:** v1.2 PR #11 was green on Ubuntu and Windows and merged as `ed9ff12`. v1.3 runs on the `feat/v1.3-persistent-history` PR are recorded in section 4 after push; fallback -> native build (GCC/MSVC) -> native tests -> boot check.
 - **Manual/automation probes:** import Auto Enhance ON by default, one undo removes it, redo/undo persists metadata to server, Amount/Intent/toggles re-plan without stacking, picker marks manual edit, analysis modal shows 18 decisions, Remove/undo/toolbar re-apply, preference OFF leaves new imports untouched, failure toast Retry succeeds with clean project; scopes tabs/regions/modal/mobile fit with no console errors.
+- **History benchmark (`scripts/benchmark_history.py`, 800x600 layered project, 15 commits):** capture median 79.7 ms, snapshot compression median 0.12 ms, history list median 3.3 ms, snapshot create median 9.0 ms, restore median 49.4 ms, startup recovery 2.2 ms, ~1.0 KB history growth per commit, 42.7 KB current / 67.7 KB peak traced memory to list 200 revisions. Full details in [HISTORY_FORMAT.md](HISTORY_FORMAT.md).
+- **History recovery/failure tests:** journal write failure, project save failure, index interruption with recovery on a fresh app instance, stale journal cleanup, uncommitted orphan snapshot cleanup, corrupt index rebuild from immutable snapshots, corrupt single revision isolation with checksum mismatch, corrupt snapshot record rejection, missing mask and retouched base asset refusal without project mutation, quota overrun with pinned snapshot retained, legacy migration baseline, same-process app-object restart and real backend process restart in Playwright.
 - **Contrast check:** unchanged six themes still pass 4.5:1 for key text pairs (RESEARCH.md).
 - **Responsive no-overflow checks:** 1440, 1280, 768, 740×360, 390×844, 360×780 (E2E covers 390×844 and 740×360 after v1.2 additions).
 
 ## 5. Architecture & code map (for reviewers)
 
 ```
-rastergator/static (SPA ~3.6k lines) ──HTTP──► rastergator/app.py (FastAPI)
+rastergator/static (SPA ~4.1k lines) <-> rastergator/app.py (FastAPI)
+                                                 + store.py (atomic local projects)
+                                                 + history.py (revisions, transactions, recovery, snapshots, retention)
+                                                 + enhance_service.py (source hash/cache, auto layer/meta, WB picker)
+                                                 + engine/auto_enhance.py + scopes.py
+                                                 + engine/adjust.py + pipeline.py (dispatch -> native)
+                                                 + engine/masks.py + vision.py (OpenCV/YOLO)
+                                                 + native_engine.py -> rastergator._native (C++17)
                                                  ├─ store.py (atomic local projects)
                                                  ├─ enhance_service.py (source hash/cache, auto layer/meta, WB picker)
                                                  ├─ engine/auto_enhance.py + scopes.py (calibrated plan, scopes)
@@ -138,7 +149,7 @@ rastergator/static (SPA ~3.6k lines) ──HTTP──► rastergator/app.py (Fas
                                                  └─ native_engine.py → rastergator._native (C++17)
 native/src/rastergator_native.cpp (~600 lines) + CMakeLists.txt + build scripts
 scripts/ (asset + quality fixture generators, corpus evaluator, benchmark)
-tests/ (~3.8k lines + 28 CC0 fixtures) · docs/ (AUTO_ENHANCE_SPEC, IMAGE_QUALITY_BENCHMARKS, RESEARCH, ARCHITECTURE, PROGRESS, CHANGELOG)
+tests/ (~5.5k lines + 28 CC0 fixtures + history tests) | docs/ (HISTORY_FORMAT, AUTO_ENHANCE_SPEC, IMAGE_QUALITY_BENCHMARKS, RESEARCH, ARCHITECTURE, PROGRESS, CHANGELOG)
 ```
 
 Read next, depending on your goal:
@@ -158,7 +169,7 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 | 9 | [Photographic-fidelity regression corpus](https://github.com/shambrain/RasterGator/issues/9) | v1.2 | Quality / verification | P0 | M | ✅ 28 CC0 fixtures + measured thresholds + baseline JSON + 100% crop review; evidence in `IMAGE_QUALITY_BENCHMARKS.md`. Keep issue open until PR acceptance/CI.
 | 10 | [Waveform, RGB parade & vectorscope](https://github.com/shambrain/RasterGator/issues/10) | v1.2 | Colour judgement | P2 | M | ✅ Engine + cached `/scopes` endpoint with regions/labels + right card/modal/palette + mobile E2E. Keep issue open until PR acceptance/CI.
 | 1 | [Move mask pipelines & reference matching into C++17](https://github.com/shambrain/RasterGator/issues/1) | v1.2 | Performance | P0 | M | Still open follow-up: v1.2 profiled Auto Enhance/scopes and found no validated hot pixel loop worth porting; remaining mask/reference speedups still candidate. |
-| 3 | [Persistent revision log & named snapshots](https://github.com/shambrain/RasterGator/issues/3) | v1.2 | Workflow / trust | P0 | M–L | Undo currently disappears on reload; photographers want versions and named snapshots |
+| 3 | [Persistent revision log & named snapshots](https://github.com/shambrain/RasterGator/issues/3) | v1.3 | Workflow / trust | P0 | M-L | Implemented on `feat/v1.3-persistent-history`: immutable revisions, crash recovery, named snapshots, retention/quota, History panel + desktop/mobile restart E2E. Keep issue open until PR acceptance/CI. |
 | 2 | [Export presets & batch export queue](https://github.com/shambrain/RasterGator/issues/2) | v1.2 | Workflow | P1 | M | Repeating export settings and processing several projects is a common real-world task |
 | 4 | [Accessibility: focus management, keyboard coverage, axe checks](https://github.com/shambrain/RasterGator/issues/4) | v1.2 | Accessibility | P1 | S–M | Close gaps in overlays (focus trap/return), automated checks and documentation |
 | 7 | [60-second walkthrough video/GIF + end-user guide](https://github.com/shambrain/RasterGator/issues/7) | v1.2 | Docs / onboarding | P1 | S | Makes evaluation and first use frictionless; good first issue |
@@ -174,9 +185,9 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 - **Photographic regression coverage:** v1.2 adds a 28-fixture CC0 corpus with measured thresholds, baseline JSON and native-pixel 100% crop review. It is a regression gate, not a guarantee across every camera/lens; extend with user-contributed license-cleared samples in issue #9 follow-up.
 - **Scopes:** waveform/parade/vectorscope are 8-bit sRGB diagnostics of the current render or a labelled mask/auto region, cached per render hash. They intentionally draw no universal skin-tone vectorscope target line; scope computation remains Python/OpenCV.
 - **YOLOv8n @ 320 px:** small objects and synthetic art can be misclassified (e.g. sun/moon labeled “kite”); model input size trade-off is intentional for CPU speed.
-- **Single-user, single-process server:** localhost trust boundary; no auth, no multi-tab conflict detection (last write wins). Fine for local desktop use; do not expose on a LAN without a proxy.
+- **Single-user, single-process server:** localhost trust boundary; no auth, no multi-process collaboration. History mutations are serialized per project in-process; concurrent browser tabs use expected-head preconditions and receive 409 `stale_head` instead of silently overwriting newer work. Fine for local desktop use; do not expose on a LAN without a proxy.
 - **Native build optional:** if no compiler/CMake is present, launchers skip the build and the app runs the Python fallback. Compiled `.pyd/.so` and `native/build/` are not in git.
-- **In-memory undo** and **no RAW/HDR/ICC** are scoped for later, not bugs.
+- **In-memory undo** remains per-tab (45 steps) while persistent revisions/named snapshots survive reloads; **no RAW/HDR/ICC** yet, and **asset/mask garbage collection** is intentionally outside v1.3 history retention.
 
 ## 7. Decisions log (why things are the way they are)
 
@@ -192,6 +203,8 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 | Auto Enhance = confidence-gated calibrated starting edit, auto-on-import ON, one undoable layer | Addresses common auto-enhance complaints (over-saturation, HDR-look, waxy skin, grey-world); failure abstains and leaves the original & user layers intact |
 | Auto Enhance analysis/planning/scopes stay Python/OpenCV | Profile shows no validated hot kernel worth porting; tuning/auditing heuristics is faster and avoids Python/native drift; pixel-changing render uses existing C++17 apply/blend kernels with parity tests |
 | Scopes have explicit 8-bit sRGB labels and no universal skin-tone line | Current pipeline is baked sRGB; skin tone is contextual; region sampling is labelled and deterministic |
+| History uses immutable compressed full-state snapshots + named pointers (no JSON patches, no image copies) | Formats are versioned, checksums deterministic, restore validates dependencies/render, rollback is simple; JSON-patch replay would be fragile across evolving layers/adjustments and image copies would bloat disk |
+| Expected-head precondition on every browser mutation; per-project in-process lock | Backward-compatible for older API clients, prevents stale-tab overwrite with a clear 409, and keeps local-first single-process scope without a collaboration subsystem |
 
 ## 8. Open questions for the next cycle
 
@@ -199,7 +212,7 @@ Milestones: **v1.2 — Speed & workflow** (due 2027-03-30) · **v2.0 — Formats
 2. **Packaging approach (#5):** portable embedded-Python ZIP first (fast, no installer) vs MSIX/Inno installer first (nicer UX, signing overhead).
 3. **Native model licensing:** keep YOLOv8n with AGPL notices, buy enterprise, or replace with a permissive detector (e.g. YOLOX/YOLO11 depending on license at the time) — affects #5 and detection quality.
 4. **Segmentation upgrade:** is an additional ONNX subject/sky segmentation model worth ~10–30 MB and extra latency for noticeably better auto masks?
-5. **Revision history scope (#3):** full snapshots only (simpler, larger) vs JSON patches (smaller, more complex merge/replay).
+5. **Revision history format (#3):** decided for v1.3 - immutable compressed full-state snapshots with named snapshot pointers; JSON patches and multi-process collaboration remain out of scope.
 6. **Auto Enhance intent (#8):** Natural is the default; preserve-mood and preserve-detail protections stay on. The feature must abstain when evidence is weak rather than force a universal look.
 7. **Image-quality release gate (#9):** choose thresholds only after measuring the curated fixture corpus; do not invent SSIM/Delta-E thresholds without baseline evidence.
 

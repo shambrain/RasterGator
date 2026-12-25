@@ -115,6 +115,12 @@ Keep Tone Reference as a distinct user-directed creative tool. Upgrade it in a s
 - Preserve target geometry and texture. Use smoothed spatial correction fields or masked adjustment layers, never a generated target image.
 - Report when the reference is a poor match (e.g. night vs daylight, different lighting, saturated stage light) and allow the user to continue at reduced strength.
 
+## Persistent history integration (v1.3)
+
+- All Auto Enhance server mutations — `POST .../enhance/apply` (apply/re-analyse), `DELETE .../enhance` and `POST .../enhance/wb-pick` — commit through `HistoryManager` as typed revisions (`auto_enhance`, `white_balance_pick`) with labels and expected-head conflict checks. A no-op apply/remove does not create a revision.
+- Revision snapshots capture `project.auto_enhance` metadata and the fixed-id `auto_enhance` layer exactly, so restoring a revision or named snapshot before/after Auto Enhance restores the layer values, analysis summary, preferences and manual-edit state. Old `auto_enhance` versions are preserved as data (no replay/recomputation on restore); the render smoke test and dependency validation run before commit.
+- The frontend drains pending autosaves before Auto Enhance, snapshot creation, restoration and history-panel actions (failed pending saves block them) and sends the current history head precondition. Restoring a revision pushes the pre-restore state onto the in-memory 45-step undo stack, so Ctrl+Z after restoring Auto Enhance returns to the previous state and Ctrl+Shift+Z reapplies it. `auto_enhance` analysis remains cached by source hash + engine version + options and independent of history.
+
 ## Engineering design
 
 ### Separation of responsibilities
