@@ -6,6 +6,10 @@ All notable changes to RasterGator are documented here. The format follows [Keep
 
 Planned work is tracked as GitHub issues and summarised in [docs/PROGRESS.md](docs/PROGRESS.md#roadmap). Nothing is merged to `main` without passing the fallback + native test jobs on Windows and Linux.
 
+### Added
+
+- **Developer credit & About dialog:** added light/dark-transparent Deveg logo assets (`deveg-logo.png`, `deveg-logo-light.png`) and placed the credit in a dedicated **About RasterGator & credits** modal reached from Help or the command palette. Removed promotional credit from onboarding and the top of Help so branding stays secondary to editing tasks; README credits use a theme-aware logo.
+
 ## [1.3.0] - 2026-12-19
 
 **Theme: persistent revision history, named snapshots and project recovery (issue #3).**

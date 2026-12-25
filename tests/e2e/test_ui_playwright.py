@@ -121,6 +121,16 @@ def test_desktop_editing_flow(browser, server):
         page.click("#empty-demo")
         page.wait_for_function("() => window.RasterGator && window.RasterGator.getState() && window.RasterGator.getUi().previewBitmap")
         _wait_saved(page)
+        # Developer credit is secondary and on-demand: About & credits lives under Help and in the palette.
+        page.click("#btn-help")
+        page.wait_for_selector("#pop-help:not(.hidden) .help-about-link")
+        page.click("#pop-help .help-about-link")
+        page.wait_for_selector("#modal-root:not(.hidden) .about-modal .about-deveg-logo")
+        about_text = page.locator(".about-modal").inner_text().lower()
+        assert "designed & developed by deveg" in about_text and "created by" in about_text
+        page.wait_for_function("() => { const img = document.querySelector('.about-modal .about-deveg-logo'); return img && img.complete && img.naturalWidth > 0; }")
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
         st = page.evaluate("() => { const s = window.RasterGator.getState(); return { id: s.id, canvas: s.canvas, layers: s.layers.length }; }")
         assert st["canvas"] == {"width": 1600, "height": 1067} and st["layers"] == 1
         pid = st["id"]
@@ -341,6 +351,21 @@ def test_mobile_layout_and_drawer(browser, server):
         page.keyboard.press("Escape")
         page.wait_for_timeout(350)
         assert page.evaluate("() => document.getElementById('app').classList.contains('drawer-open')") is False
+
+        # About & credits is reachable from the palette on phone and fits within the viewport.
+        page.tap("#btn-palette")
+        page.wait_for_selector("#palette:not(.hidden)")
+        page.locator("#palette-input").fill("about rastergator")
+        page.wait_for_timeout(160)
+        assert "About RasterGator & credits" in page.locator(".palette-item").first.inner_text()
+        page.locator(".palette-item").first.tap()
+        page.wait_for_selector("#modal-root:not(.hidden) .about-modal .about-deveg-logo")
+        about_box = page.locator(".about-modal").bounding_box()
+        assert about_box["x"] >= 0 and about_box["x"] + about_box["width"] <= 390 + 1 and about_box["y"] >= 0
+        page.wait_for_function("() => { const img = document.querySelector('.about-modal .about-deveg-logo'); return img && img.complete && img.naturalWidth > 0; }")
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => document.getElementById('modal-root').classList.contains('hidden')")
 
         # double-tap zooms in around the tap and zooms back out
         sbox = page.locator("#stage").bounding_box()

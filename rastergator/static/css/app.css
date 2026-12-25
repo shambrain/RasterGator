@@ -935,3 +935,47 @@ html[data-reduced-motion="true"] .ae-top-btn.busy .ic { animation: none; }
   .history-modal .modal-foot { flex-wrap: wrap; }
   .snapshot-actions .btn { flex: 1 1 44%; }
 }
+
+/* About & developer credit (secondary, on-demand About surface) */
+.help-about-link {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%;
+  margin: 2px 0 0; padding: 10px 9px; border: 1px solid var(--line); border-radius: 11px;
+  background: var(--surface-2); color: var(--text-soft); text-align: left; cursor: pointer; font: inherit;
+  transition: background .16s var(--ease), border-color .16s var(--ease);
+}
+.help-about-link:hover { background: var(--surface-3); border-color: var(--line-strong); }
+.help-about-main { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.help-about-main > .ic { color: var(--primary); flex: none; }
+.help-about-main b { display: block; font-size: 12.2px; color: var(--text); }
+.help-about-main small { display: block; margin-top: 1px; font-size: 10.7px; color: var(--muted); line-height: 1.35; }
+.help-about-arrow { display: inline-flex; flex: none; color: var(--muted); }
+.about-modal { width: min(520px, 100%); }
+.about-body { gap: 13px; }
+.about-intro { display: flex; align-items: center; gap: 11px; }
+.about-app-icon { width: 46px; height: 46px; border-radius: 12px; box-shadow: var(--shadow-sm); flex: none; }
+.about-intro b { display: block; font-size: 14px; }
+.about-intro small { display: block; margin-top: 2px; font-size: 11px; color: var(--muted); }
+.about-credit-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 14px 15px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-2);
+}
+.about-credit-copy { min-width: 0; }
+.about-credit-copy .panel-kicker { margin: 0 0 3px; }
+.about-credit-copy h3 { margin: 0 0 4px; font-size: 14px; letter-spacing: -.01em; color: var(--text); }
+.about-credit-copy p { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+.about-deveg-logo { display: block; height: 38px; width: auto; max-width: 170px; flex: none; }
+.about-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.about-fact {
+  display: flex; align-items: flex-start; gap: 6px; border: 1px solid var(--line); border-radius: 11px;
+  padding: 9px 10px; background: var(--surface); font-size: 10.8px; line-height: 1.35; color: var(--text-soft);
+}
+.about-fact .ic { color: var(--primary); flex: none; margin-top: 1px; }
+.about-modal .modal-foot { align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); }
+.about-foot-note { font-size: 10.8px; color: var(--muted); line-height: 1.4; }
+.about-modal :focus-visible { outline: 3px solid color-mix(in srgb, var(--primary) 42%, transparent); outline-offset: 2px; }
+@media (max-width: 520px) {
+  .about-credit-card { flex-direction: column; align-items: flex-start; }
+  .about-deveg-logo { height: 34px; }
+  .about-facts { grid-template-columns: 1fr; }
+  .about-modal .modal-foot { flex-wrap: wrap; }
+}

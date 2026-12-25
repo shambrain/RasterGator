@@ -1925,6 +1925,51 @@ async function openHistoryModal({ keepReturnFocus = false } = {}) {
     renderHistoryModal();
   }
 }
+const DARK_THEMES = new Set(['blue-hour', 'slate-studio', 'midnight-contrast']);
+function openAboutModal() {
+  if (!META) return;
+  closePopovers();
+  ui.modalReturnFocus = els.btnHelp || document.activeElement;
+  ui.modalKind = 'about';
+  const root = els.modalRoot;
+  const dark = DARK_THEMES.has(document.documentElement.dataset.theme || 'rastergator');
+  const logoSrc = dark ? '/static/img/deveg-logo-light.png' : '/static/img/deveg-logo.png';
+  root.classList.remove('hidden'); root.dataset.kind = 'about';
+  root.setAttribute('aria-label', 'About RasterGator and credits');
+  root.innerHTML = `<div class="modal-card about-modal" role="document">
+    <div class="modal-head"><div><p class="panel-kicker">About</p><h2>RasterGator ${esc(META.version)}</h2><p>Calm, local-first photo editing. Your photos and history stay on this computer.</p></div><button class="icon-btn" id="about-close" type="button" data-action="about-close" aria-label="Close about">${icon('x', 18)}</button></div>
+    <div class="modal-body about-body">
+      <div class="about-intro">
+        <img class="about-app-icon" src="/static/img/rastergator.png" alt="" width="46" height="46">
+        <div><b>RasterGator</b><small>Version ${esc(META.version)} · local &amp; private</small></div>
+      </div>
+      <div class="about-credit-card">
+        <div class="about-credit-copy">
+          <p class="panel-kicker">Created by</p>
+          <h3>Designed &amp; developed by Deveg.</h3>
+          <p>Independent developer behind RasterGator's calm, capable photo workflow.</p>
+        </div>
+        <img class="about-deveg-logo" src="${logoSrc}" alt="Deveg" width="160" height="50" decoding="async">
+      </div>
+      <div class="about-facts">
+        <div class="about-fact">${icon('shield', 14)}<span>Non-destructive layers, masks and persistent history</span></div>
+        <div class="about-fact">${icon('leaf', 14)}<span>No accounts, cloud, telemetry or CDN dependencies</span></div>
+        <div class="about-fact">${icon('info', 14)}<span>MIT-licensed project · third-party notices included</span></div>
+      </div>
+    </div>
+    <div class="modal-foot"><span class="about-foot-note">RasterGator ${esc(META.version)} · Designed &amp; developed by Deveg.</span><button class="btn primary" type="button" data-action="about-close">Close</button></div>
+  </div>`;
+  try { $('#about-close')?.focus({ preventScroll: true }); } catch (_) {}
+}
+function onAboutClick(ev) {
+  const tr = ev.target.closest('[data-action]'); if (!tr) return;
+  const action = tr.dataset.action;
+  if (!action || !action.startsWith('about-')) return;
+  if (tr.disabled) return;
+  ev.preventDefault();
+  if (action === 'about-open') openAboutModal();
+  else if (action === 'about-close') closeModalRoot();
+}
 async function loadMoreHistory() {
   if (!state || ui.historyLoading || !ui.historyHasMore) return;
   ui.historyLoading = true;
@@ -2540,7 +2585,12 @@ function buildHelpPopover() {
       <div class="help-row"><span>Retouch</span><span>OpenCV inpainting on a safe copy</span></div>
       <div class="help-row"><span>Privacy</span><span>no uploads, no accounts, no telemetry</span></div>
     </div>
-    <div class="help-section"><h4>Calm by design</h4><p style="margin:0;font-size:11.8px;line-height:1.55;color:var(--muted)">One clear next step, forgiving undo, quiet autosave, restrained colour and reduced-motion support keep cognitive load low — especially when you are working against a clock.</p></div>`;
+    <div class="help-section"><h4>Calm by design</h4><p style="margin:0;font-size:11.8px;line-height:1.55;color:var(--muted)">One clear next step, forgiving undo, quiet autosave, restrained colour and reduced-motion support keep cognitive load low - especially when you are working against a clock.</p></div>
+    <button class="help-about-link" type="button" data-action="about-open" aria-label="About RasterGator and credits">
+      <span class="help-about-main">${icon('info', 16)}<span><b>About RasterGator &amp; credits</b><small>Version, local-first details and developer credit</small></span></span>
+      <span class="help-about-arrow">${icon('arrowRight', 14)}</span>
+    </button>
+`;
 }
 function nativeSummary() {
   const n = META?.native || {};
@@ -2633,6 +2683,7 @@ function commandCatalog() {
     toast(next ? 'New photos will be auto-enhanced on import.' : 'Auto Enhance on import is off. New photos open untouched.', 'info');
   }, 'auto enhance import new photos preference toggle', autoEnhanceOnImport() ? '#12B8B2' : '#8A94A6');
   add('help-open', 'Help', 'Show shortcuts & about', 'Keyboard reference and what is real under the hood', 'help', () => { togglePopover(els.popHelp, els.btnHelp); }, 'keys help about');
+  add('help-about', 'Help', 'About RasterGator & credits', 'Version, local-first details and developer credit', 'info', () => openAboutModal(), 'about credits deveg developer version license');
   return cmds;
 }
 
@@ -2937,6 +2988,7 @@ async function boot() {
   document.addEventListener('click', onScopeClick);
   document.addEventListener('change', onScopeChange);
   document.addEventListener('click', onHistoryClick);
+  document.addEventListener('click', onAboutClick);
   // Fluent-style drag-to-reorder for the layer stack (grip handle). Up/Down buttons remain for keyboard/touch.
   els.leftPanel.addEventListener('dragstart', (ev) => {
     const handle = ev.target.closest('[data-drag-layer]');
